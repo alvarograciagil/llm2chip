@@ -67,6 +67,15 @@ pub enum Op {
     /// each of `groups` groups of channels, the sum of its values and of their squares over
     /// `count` values. `(x − mean) · rsqrt(var + eps) · w + b`, `w` and `b` per channel.
     GroupNorm { src: Buf, sums: Buf, squares: Buf, count: usize, weight: String, groups: usize, dst: Buf },
+    /// Qwen4's gated residual streams: the token embedding, tiled into `hc_count`
+    /// streams of `hidden`, each starting as the embedding.
+    StreamInit { src: Buf, dst: Buf, hc_count: usize },
+    /// Read the streams into the vector a sub-block sees: a grouped RMS norm over the
+    /// streams, a low-rank sigmoid gate, and the mean over streams of the gated streams.
+    /// With `inject`, also the per-stream gains its output is written back with.
+    HyperMix { src: Buf, norm: String, down: String, up: String, inject: Option<String>, hc_count: usize, hidden: usize, lowrank: usize, mixed: Buf, gains: Option<Buf> },
+    /// Write a sub-block's output back into the streams: each stream gains `gains[s] · branch`.
+    HyperWrite { streams: Buf, branch: Buf, gains: Buf, hc_count: usize, hidden: usize, dst: Buf },
 }
 
 impl Op {
@@ -90,6 +99,9 @@ impl Op {
             // A store keeps its other rows: writing one also reads it.
             Op::StoreRow { src, store } => (vec![*src, *store], vec![*store]),
             Op::GroupNorm { src, sums, squares, dst, .. } => (vec![*src, *sums, *squares], vec![*dst]),
+            Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
+            Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
         }
     }
 }
@@ -425,7 +437,7 @@ fn emit_layer_tail(e: &mut Emit, s: &Shape, prefix: &str, x: Buf, mixed: Buf) ->
 }
 
 /// The checkpoints `compile_model` can turn into a program, by `model_type`.
-pub const SIMULATED_FAMILIES: [&str; 13] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
+pub const SIMULATED_FAMILIES: [&str; 17] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
 
 /// Compiles any supported checkpoint from its `config.json`.
 pub fn compile_model(config: &str) -> Result<Program, String> {
@@ -435,6 +447,7 @@ pub fn compile_model(config: &str) -> Result<Program, String> {
     }
     match value.get("model_type").and_then(Value::as_str) {
         Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text") => compile_qwen3_5(config),
+        Some("qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text") => compile_qwen4(config),
         Some("llama" | "mistral" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "gemma3_text") => compile_llama(&value),
         Some("deepseek_v3") => compile_deepseek(&value),
         // Janus writes text and images with the Llama in its text configuration, and draws
@@ -927,6 +940,156 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
     Ok(e.program)
 }
 
+/// Compiles a Qwen4 text model. The body is Qwen3.5's — Gated DeltaNet, full attention
+/// with an output gate, a mixture of experts — wrapped in Qwen4's gated residual streams:
+/// the embedding is tiled into `hc_count` streams, each sub-block reads a low-rank gated
+/// mixture of them and writes its output back, and a final mixer combines the streams for
+/// the head. There is no norm after the streams.
+///
+/// Two Qwen4 pieces are not compiled yet, so this is exact only while they do not bind:
+/// the Qwen Sparse Attention indexer is not selected over (full-attention layers attend
+/// over every cached key, which is exact while `indexer_budget` covers the context), and
+/// the per-layer n-gram embedding and the MTP draft head are left out.
+pub fn compile_qwen4(config: &str) -> Result<Program, String> {
+    let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
+    let text = config.get("text_config").unwrap_or(&config);
+    let hidden = dim(text, "hidden_size")?;
+    let vocab = dim(text, "vocab_size")?;
+    let head_dim = dim(text, "head_dim")?;
+    let key_heads = dim(text, "linear_num_key_heads")?;
+    let key_dim = dim(text, "linear_key_head_dim")?;
+    let value_heads = dim(text, "linear_num_value_heads")?;
+    let value_dim = dim(text, "linear_value_head_dim")?;
+    let kernel = dim(text, "linear_conv_kernel_dim")?;
+    let rope_factor = text.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(0.25);
+    let rope_theta = text.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(Value::as_f64).unwrap_or(1e7) as f32;
+    let hc_count = text.get("hc_count").and_then(Value::as_u64).unwrap_or(4) as usize;
+    let hc_lowrank = text.get("hc_lowrank").and_then(Value::as_u64).unwrap_or(256) as usize;
+    let layer_types: Vec<String> = match text.get("layer_types").and_then(Value::as_array) {
+        Some(list) => list.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        None => {
+            let interval = dim(text, "full_attention_interval")?;
+            (1..=dim(text, "num_hidden_layers")?).map(|i| if i % interval == 0 { "full_attention".to_string() } else { "linear_attention".to_string() }).collect()
+        }
+    };
+    let moe = if text.get("num_experts").is_some() {
+        Some(MoeShape {
+            experts: dim(text, "num_experts")?,
+            top_k: dim(text, "num_experts_per_tok")?,
+            intermediate: dim(text, "moe_intermediate_size")?,
+            shared_intermediate: dim(text, "shared_expert_intermediate_size")?,
+        })
+    } else {
+        None
+    };
+    let shape = Shape {
+        hidden,
+        intermediate: if moe.is_some() { 0 } else { dim(text, "intermediate_size")? },
+        heads: dim(text, "num_attention_heads")?,
+        kv_heads: dim(text, "num_key_value_heads")?,
+        head_dim,
+        rotary: (head_dim as f64 * rope_factor) as usize,
+        moe,
+    };
+
+    let streams = hc_count * hidden;
+    let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
+    let mut x = e.buf(hidden);
+    e.op("Read embedding", Op::EmbRead { table: "model.embed_tokens".into(), dst: x });
+    let mut s = e.buf(streams);
+    e.op("Tile embedding into streams", Op::StreamInit { src: x, dst: s, hc_count });
+
+    for (i, kind) in layer_types.iter().enumerate() {
+        e.layer = Some(i as u32);
+        let prefix = format!("model.layers.{i}");
+        let hc = |n: &str| format!("{prefix}.{n}_hyper_connection");
+        let mixed = e.buf(hidden);
+        let gains = e.buf(hc_count);
+        e.op("Attention hyper-connection", Op::HyperMix {
+            src: s,
+            norm: format!("{}.hc_norm", hc("attn")),
+            down: format!("{}.input_mix_weight_down", hc("attn")),
+            up: format!("{}.input_mix_weight_up", hc("attn")),
+            inject: Some(format!("{}.block_inject_weight", hc("attn"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed,
+            gains: Some(gains),
+        });
+        let branch = match kind.as_str() {
+            "full_attention" => emit_attention(&mut e, &shape, &prefix, mixed),
+            "linear_attention" => {
+                let key_len = key_heads * key_dim;
+                let value_len = value_heads * value_dim;
+                let conv_dim = 2 * key_len + value_len;
+                let qkv = e.matvec("QKV projection", format!("{prefix}.linear_attn.in_proj_qkv"), mixed, conv_dim);
+                let z = e.matvec("Z projection", format!("{prefix}.linear_attn.in_proj_z"), mixed, value_len);
+                let b = e.matvec("β projection", format!("{prefix}.linear_attn.in_proj_b"), mixed, value_heads);
+                let a = e.matvec("a projection", format!("{prefix}.linear_attn.in_proj_a"), mixed, value_heads);
+                let slot = e.program.conv_slots.len();
+                e.program.conv_slots.push((conv_dim, kernel));
+                e.program.delta_slots.push(value_heads * key_dim * value_dim);
+                let conv = e.buf(conv_dim);
+                e.op("Causal convolution", Op::Dconv { slot, weight: format!("{prefix}.linear_attn.conv1d"), src: qkv, dst: conv });
+                let silu = e.buf(conv_dim);
+                e.op("SiLU activation", Op::Silu { src: conv, dst: silu });
+                let out = e.buf(value_len);
+                e.op(
+                    "Delta rule",
+                    Op::DeltaStep { slot, mixed: silu, a, b, a_log: format!("{prefix}.linear_attn.A_log"), dt_bias: format!("{prefix}.linear_attn.dt_bias"), key_dim, key_heads, value_dim, value_heads, dst: out },
+                );
+                let gated = e.buf(value_len);
+                e.op("Gated norm", Op::RmsGated { src: out, z, weight: format!("{prefix}.linear_attn.norm"), block: value_dim, dst: gated });
+                e.matvec("Output projection", format!("{prefix}.linear_attn.out_proj"), gated, hidden)
+            }
+            other => return Err(format!("unknown layer type: {other:?}")),
+        };
+        let written = e.buf(streams);
+        e.op("Write attention branch", Op::HyperWrite { streams: s, branch, gains, hc_count, hidden, dst: written });
+        s = written;
+
+        let mixed2 = e.buf(hidden);
+        let gains2 = e.buf(hc_count);
+        e.op("MLP hyper-connection", Op::HyperMix {
+            src: s,
+            norm: format!("{}.hc_norm", hc("mlp")),
+            down: format!("{}.input_mix_weight_down", hc("mlp")),
+            up: format!("{}.input_mix_weight_up", hc("mlp")),
+            inject: Some(format!("{}.block_inject_weight", hc("mlp"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: mixed2,
+            gains: Some(gains2),
+        });
+        let down = emit_feed_forward(&mut e, &shape, &prefix, mixed2);
+        let next = e.buf(streams);
+        e.op("Write mlp branch", Op::HyperWrite { streams: s, branch: down, gains: gains2, hc_count, hidden, dst: next });
+        s = next;
+    }
+
+    e.layer = None;
+    e.program.logits_from = e.program.ops.len();
+    let final_hidden = e.buf(hidden);
+    e.op("Combine streams", Op::HyperMix {
+        src: s,
+        norm: "model.hyper_connection_mixer.hc_norm".into(),
+        down: "model.hyper_connection_mixer.input_mix_weight_down".into(),
+        up: "model.hyper_connection_mixer.input_mix_weight_up".into(),
+        inject: None,
+        hc_count,
+        hidden,
+        lowrank: hc_lowrank,
+        mixed: final_hidden,
+        gains: None,
+    });
+    e.program.final_hidden = final_hidden;
+    let logits = e.matvec("Vocabulary output", "lm_head".into(), final_hidden, vocab);
+    e.program.logits = logits;
+    Ok(e.program)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,6 +1205,9 @@ mod tests {
             Op::GroupNorm { src, sums, squares, dst, .. } => (vec![*src, *sums, *squares], vec![*dst]),
                 Op::Concat { a, b, dst } => (vec![*a, *b], vec![*dst]),
                 Op::Moe { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
+                Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
             };
             for r in reads {
                 assert!(written[r], "{} reads a buffer never written", inst.name);
@@ -1050,6 +1216,17 @@ mod tests {
                 written[w] = true;
             }
         }
+    }
+
+    #[test]
+    fn qwen4_compiles_and_wraps_the_body_in_streams() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        assert_eq!(program.family, "qwen4");
+        // The embedding is tiled into the streams, each sub-block reads a mixture of them,
+        // and the streams are combined once for the head.
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::StreamInit { hc_count: 4, .. })));
+        assert!(program.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() >= 2);
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::HyperWrite { .. })));
     }
 }
 

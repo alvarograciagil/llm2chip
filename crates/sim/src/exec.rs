@@ -176,6 +176,7 @@ impl Engine {
                 Op::Dconv { weight, .. } => vec![format!("{weight}.weight")],
                 Op::DeltaStep { a_log, dt_bias, .. } => vec![a_log.clone(), dt_bias.clone()],
                 Op::AddWeight { weight, .. } | Op::MulWeight { weight, .. } => vec![weight.clone()],
+                Op::HyperMix { norm, .. } => vec![format!("{norm}.weight")],
                 _ => vec![],
             };
             for name in names {
@@ -796,8 +797,89 @@ impl Engine {
                 }
                 self.quantize(*dst);
             }
+            Op::StreamInit { src, dst, hc_count } => {
+                let emb = self.buffers[*src].clone();
+                let len = emb.len();
+                for s in 0..*hc_count {
+                    self.buffers[*dst][s * len..(s + 1) * len].copy_from_slice(&emb);
+                }
+            }
+            Op::HyperMix { src, norm, down, up, inject, hc_count, hidden, lowrank, mixed, gains } => {
+                self.run_hyper_mix(*src, norm, down, up, inject.as_deref(), *hc_count, *hidden, *lowrank, *mixed, *gains)?;
+            }
+            Op::HyperWrite { streams, branch, gains, hidden, dst, .. } => {
+                self.run_hyper_write(*streams, *branch, *gains, *hidden, *dst);
+            }
         }
         Ok(())
+    }
+
+    /// Qwen4's gated-residual mixture: a grouped RMS norm of the streams, a low-rank
+    /// sigmoid gate, and the mean over streams of the gated streams; with `inject`, the
+    /// per-stream gains a sub-block's output is written back with.
+    #[allow(clippy::too_many_arguments)]
+    fn run_hyper_mix(&mut self, src: usize, norm: &str, down: &str, up: &str, inject: Option<&str>, hc_count: usize, hidden: usize, lowrank: usize, mixed: usize, gains: Option<usize>) -> Result<(), String> {
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+        let streams = self.buffers[src].clone();
+        let w = self.floats[&format!("{norm}.weight")].clone();
+        let mut normed = vec![0f32; streams.len()];
+        for (g, chunk) in streams.chunks_exact(hidden).enumerate() {
+            let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            for (j, (o, &c)) in normed[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                *o = c * inv * (1.0 + w[g * hidden + j]);
+            }
+        }
+        let mix_low = {
+            let m = self.weights.matrix(down)?;
+            let mut v = vec![0f32; lowrank];
+            m.apply(&normed, &mut v);
+            v.iter_mut().for_each(|x| *x = f.silu(*x / hc_count as f32));
+            v
+        };
+        let mix = {
+            let m = self.weights.matrix(up)?;
+            let mut v = vec![0f32; streams.len()];
+            m.apply(&mix_low, &mut v);
+            v.iter_mut().for_each(|x| *x = f.sigmoid(*x));
+            v
+        };
+        let mut out = vec![0f32; hidden];
+        for s in 0..hc_count {
+            for j in 0..hidden {
+                out[j] += mix[s * hidden + j] * normed[s * hidden + j];
+            }
+        }
+        out.iter_mut().for_each(|v| *v /= hc_count as f32);
+        self.buffers[mixed].copy_from_slice(&out);
+        self.quantize(mixed);
+        if let (Some(inject_name), Some(gains_dst)) = (inject, gains) {
+            let inj = {
+                let m = self.weights.matrix(inject_name)?;
+                let mut v = vec![0f32; hc_count];
+                m.apply(&normed, &mut v);
+                v
+            };
+            let mut g = vec![0f32; hc_count];
+            for (s, x) in g.iter_mut().zip(&inj) {
+                *s = 2.0 * f.sigmoid(*x / hc_count as f32);
+            }
+            self.buffers[gains_dst].copy_from_slice(&g);
+            self.quantize(gains_dst);
+        }
+        Ok(())
+    }
+
+    /// Write a sub-block's output back into the streams: each stream gains `gains[s] · branch`.
+    fn run_hyper_write(&mut self, streams: usize, branch: usize, gains: usize, hidden: usize, dst: usize) {
+        let (s, b, g) = (&self.buffers[streams], &self.buffers[branch], &self.buffers[gains]);
+        let mut out = vec![0f32; s.len()];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = s[i] + g[i / hidden] * b[i % hidden];
+        }
+        self.buffers[dst].copy_from_slice(&out);
+        self.quantize(dst);
     }
 
     #[allow(clippy::too_many_arguments)]

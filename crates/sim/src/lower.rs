@@ -347,6 +347,9 @@ fn buffers_read(op: &Op) -> Vec<usize> {
         Op::LoadRow { store, .. } | Op::LoadRows { store, .. } => vec![*store],
         Op::StoreRow { src, store } => vec![*src, *store],
         Op::GroupNorm { src, sums, squares, .. } => vec![*src, *sums, *squares],
+        Op::StreamInit { src, .. } => vec![*src],
+        Op::HyperMix { src, .. } => vec![*src],
+        Op::HyperWrite { streams, branch, gains, .. } => vec![*streams, *branch, *gains],
     }
 }
 
@@ -2305,6 +2308,11 @@ impl Layout {
         let size = |buffer: usize| -> O::N { (program.buffers[buffer] as u32).into() };
         let zero: O::N = 0.into();
         match op {
+            // Qwen4's gated residual streams run in the simulator's engine; lowering them
+            // to gates is not done yet.
+            Op::StreamInit { .. } | Op::HyperMix { .. } | Op::HyperWrite { .. } => {
+                return Err("qwen4's gated residual streams are not lowered to gates yet".into());
+            }
             Op::EmbRead { dst, .. } if self.from_image.get() => {
                 let output = program.rows().ok_or("this model does not read images")?.output;
                 let len = program.buffers[*dst] as u32;
