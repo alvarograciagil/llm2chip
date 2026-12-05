@@ -4,6 +4,7 @@
 mod deepseek;
 mod llama;
 mod qwen3_5;
+mod qwen4;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,7 +114,7 @@ pub struct ModelGraph {
 
 /// The `model_type`s a circuit can be estimated for.
 pub fn designable_family(model_type: &str) -> bool {
-    matches!(model_type, "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "deepseek_v3" | "janus") || llama::FAMILIES.contains(&model_type)
+    matches!(model_type, "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "deepseek_v3" | "janus") || llama::FAMILIES.contains(&model_type)
 }
 
 /// Families estimated from their shape alone: what sets them apart is not modelled.
@@ -140,6 +141,7 @@ impl ModelGraph {
         let model_type = config.get("model_type").and_then(Value::as_str);
         match model_type {
             Some("qwen3_5") | Some("qwen3_5_text") | Some("qwen3_5_moe") | Some("qwen3_5_moe_text") => qwen3_5::build(name, &config),
+            Some("qwen4") | Some("qwen4_text") | Some("qwen4_moe") | Some("qwen4_moe_text") => qwen4::build(name, &config),
             Some("deepseek_v3") => deepseek::build(name, &config),
             // Janus's language model is the Llama in its text configuration; its image
             // decoder is not part of the chip.
@@ -244,6 +246,26 @@ mod tests {
         assert!((total / 35e9 - 1.0).abs() < 0.08, "total {total}");
         let read: u64 = m.stages.iter().filter(|s| s.block != Block::Mtp).map(|s| if let StageKind::Matvec { weights } = s.kind { weights } else { 0 }).sum();
         assert!(read as f64 / total < 0.2, "reads {read} of {total}");
+    }
+
+    #[test]
+    fn qwen4_matches_the_released_checkpoint() {
+        // The released Qwen4-35B-A3B checkpoint holds 56.823B logical weights:
+        // a 35.038B backbone, a 20.480B n-gram table, a 0.859B MTP head and a
+        // 0.447B vision encoder.
+        let m = ModelGraph::from_config_json("qwen4", include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        let total = m.total_params() as f64;
+        assert!((total / 56.823e9 - 1.0).abs() < 0.005, "total {total}");
+        let mtp = m.params_in(Block::Mtp) as f64;
+        assert!((mtp / 0.859e9 - 1.0).abs() < 0.02, "mtp {mtp}");
+        let vision = m.params_in(Block::Vision) as f64;
+        assert!((vision / 0.447e9 - 1.0).abs() < 0.02, "vision {vision}");
+        let ngram = m.params_where(|t| t.name.contains("ngram_embedding")) as f64;
+        assert!((ngram / 20.480e9 - 1.0).abs() < 0.01, "ngram {ngram}");
+        let backbone = total - mtp - vision - ngram;
+        assert!((backbone / 35.038e9 - 1.0).abs() < 0.005, "backbone {backbone}");
+        assert_eq!(m.family, "qwen4");
+        assert!(designable_family("qwen4_moe"));
     }
 
     #[test]

@@ -13,20 +13,22 @@ use netlist::soc::{FirmwareImage, SocConfig};
 use netlist::{cell_design, die_design, to_verilog, to_vhdl, CellConfig, ControlWord, Design, DieConfig, RomWord, Simulator, TestStep};
 use wasm_bindgen::prelude::*;
 
-const BUILTIN_MODELS: [(&str, &str, &str); 6] = [
+const BUILTIN_MODELS: [(&str, &str, &str); 7] = [
     ("qwen3.8-27b", "Qwen3.8-27B", include_str!("../../../models/qwen3.8-27b.json")),
     ("qwen3.6-35b-a3b", "Qwen3.6-35B-A3B (MoE)", include_str!("../../../models/qwen3.6-35b-a3b.json")),
+    ("qwen4-35b-a3b", "Qwen4-35B-A3B (MoE)", include_str!("../../../models/qwen4-35b-a3b.json")),
     ("llama-3.1-8b", "Llama 3.1 8B", include_str!("../../../models/llama-3.1-8b.json")),
     ("stories110m", "stories110M", include_str!("../../../models/stories110m.json")),
     ("stories15m", "stories15M", include_str!("../../../models/stories15m.json")),
     ("stories260k", "stories260K", include_str!("../../../models/stories260k.json")),
 ];
 
-const PRESETS: [&str; 7] = [
+const PRESETS: [&str; 8] = [
     include_str!("../../../presets/qwen-sram.json"),
     include_str!("../../../presets/qwen-voice.json"),
     include_str!("../../../presets/qwen-stacked-dram.json"),
     include_str!("../../../presets/qwen-moe.json"),
+    include_str!("../../../presets/qwen4-moe.json"),
     include_str!("../../../presets/llama-rom.json"),
     include_str!("../../../presets/fpga-u250.json"),
     include_str!("../../../presets/fpga-ulx3s.json"),
