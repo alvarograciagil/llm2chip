@@ -302,7 +302,8 @@ fn add_hyper_connection(
     }
     let streams = d.streams;
     if inject {
-        tensors.push(tensor(format!("{prefix}.block_inject_weight"), d.hc_count, d.hidden, block, layer, false));
+        // The injection reads the whole stream vector: one gain per stream.
+        tensors.push(tensor(format!("{prefix}.block_inject_weight"), d.hc_count, d.streams, block, layer, false));
     }
     tensors.push(tensor(format!("{prefix}.hc_norm"), 1, streams, Block::Norm, layer, false));
     tensors.push(tensor(format!("{prefix}.input_mix_weight_down"), d.hc_lowrank, streams, block, layer, false));
@@ -312,7 +313,7 @@ fn add_hyper_connection(
     stages.push(matvec("hyper-connection mix down", layer, block, d.hc_lowrank * streams));
     stages.push(matvec("hyper-connection mix up", layer, block, streams * d.hc_lowrank));
     if inject {
-        stages.push(matvec("hyper-connection inject", layer, block, d.hc_count * d.hidden));
+        stages.push(matvec("hyper-connection inject", layer, block, d.streams * d.hc_count));
     }
 }
 
@@ -419,7 +420,7 @@ fn add_mtp_head(d: &Dims, tensors: &mut Vec<WeightTensor>, stages: &mut Vec<Stag
     }
     // Its own streams around the attention and the MLP, and an input mixer.
     for prefix in ["mtp.layers.0.attn_hyper_connection", "mtp.layers.0.mlp_hyper_connection"] {
-        tensors.push(tensor(format!("{prefix}.block_inject_weight"), d.hc_count, d.hidden, b, None, false));
+        tensors.push(tensor(format!("{prefix}.block_inject_weight"), d.hc_count, d.streams, b, None, false));
         tensors.push(tensor(format!("{prefix}.hc_norm"), 1, d.streams, Block::Norm, None, false));
         tensors.push(tensor(format!("{prefix}.input_mix_weight_down"), d.hc_lowrank, d.streams, b, None, false));
         tensors.push(tensor(format!("{prefix}.input_mix_weight_up"), d.streams, d.hc_lowrank, b, None, false));
@@ -443,7 +444,7 @@ fn add_mtp_head(d: &Dims, tensors: &mut Vec<WeightTensor>, stages: &mut Vec<Stag
         stages.push(vector("mtp: hyper-connection norm", None, b, 3 * d.streams, 0));
         stages.push(matvec("mtp: hyper-connection mix down", None, b, d.hc_lowrank * d.streams));
         stages.push(matvec("mtp: hyper-connection mix up", None, b, d.streams * d.hc_lowrank));
-        stages.push(matvec("mtp: hyper-connection inject", None, b, d.hc_count * d.hidden));
+        stages.push(matvec("mtp: hyper-connection inject", None, b, d.streams * d.hc_count));
     }
     stages.push(vector("mtp: mixer norm", None, b, 3 * d.streams, 0));
     stages.push(matvec("mtp: mixer down", None, b, d.hc_lowrank * d.streams));
