@@ -22,12 +22,6 @@ use crate::{
 };
 use serde_json::Value;
 
-/// The released checkpoint indexes its n-gram table with 16 heads
-/// (`ngram_heads_offsets` has 16 entries). The config does not state the count,
-/// so it is fixed here; the table's size is `ngram_vocab_size_base ×
-/// ple_embed_dim` whatever the head count, so this only shapes the tensor.
-const NGRAM_HEADS: u64 = 16;
-
 struct Dims {
     hidden: u64,
     vocab: u64,
@@ -54,6 +48,10 @@ struct Dims {
     ple_conv_kernel: u64,
     ple_layers: Vec<u32>,
     ngram_vocab_base: u64,
+    /// The n-gram table's heads, `(ngram_size − 1) × heads_per_ngram`; the table
+    /// is `ngram_vocab_size_base × ple_embed_dim` whatever this count, so it only
+    /// shapes the tensor.
+    ngram_heads: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -114,12 +112,15 @@ pub(crate) fn build(name: &str, config: &Value) -> Result<ModelGraph, ModelError
         indexer_out: (indexer_n_heads + indexer_kv_heads) * indexer_head_dim,
         ple_embed_dim: or("ple_embed_dim", 0),
         ple_conv_kernel: or("ple_conv_kernel_size", 4),
+        // `ple_layer_ids` is one-indexed in the config — the reference validates
+        // `1 ≤ id` and reads `layer_types[id − 1]` — so the graph keeps id − 1.
         ple_layers: text
             .get("ple_layer_ids")
             .and_then(Value::as_array)
-            .map(|list| list.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
+            .map(|list| list.iter().filter_map(Value::as_u64).map(|v| v.saturating_sub(1) as u32).collect())
             .unwrap_or_default(),
         ngram_vocab_base: or("ngram_vocab_size_base", 0),
+        ngram_heads: or("ngram_size", 0).saturating_sub(1) * or("heads_per_ngram", 0),
     };
     let layer_types: Vec<Value> = match text.get("layer_types").and_then(Value::as_array) {
         Some(list) => list.clone(),
@@ -318,14 +319,14 @@ fn add_hyper_connection(
 /// The per-layer n-gram embedding: a hashed table read by the token's n-gram
 /// context, projected and convolved into the layer's streams.
 fn add_ple(d: &Dims, layer: u32, tensors: &mut Vec<WeightTensor>, stages: &mut Vec<Stage>) {
-    if d.ple_embed_dim == 0 || d.ngram_vocab_base == 0 {
+    if d.ple_embed_dim == 0 || d.ngram_vocab_base == 0 || d.ngram_heads == 0 {
         return;
     }
     let l = Some(layer);
     let b = Block::Mlp;
     let p = format!("layers.{layer}.ple");
-    let rows = d.ngram_vocab_base * NGRAM_HEADS;
-    let cols = d.ple_embed_dim / NGRAM_HEADS;
+    let rows = d.ngram_vocab_base * d.ngram_heads;
+    let cols = d.ple_embed_dim / d.ngram_heads;
     // The table is read-only, like the token embedding.
     tensors.push(tensor(format!("{p}.ple_embedding.ngram_embedding"), rows, cols, Block::Embedding, l, false));
     tensors.push(tensor(format!("{p}.key_proj"), d.hidden, d.streams, b, l, false));
