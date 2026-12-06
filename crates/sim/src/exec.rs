@@ -338,10 +338,11 @@ impl Engine {
         self.draft_tokens = tokens;
     }
 
-    /// Copies the main model's final hidden state into the draft head's input.
+    /// Copies the main model's final hidden state — or, when the draft head reads another
+    /// buffer, that one — into the draft head's input.
     pub fn feed_draft_from_main(&mut self) {
         let Some(draft) = &self.program.draft else { return };
-        let (src, dst) = (self.program.final_hidden, draft.hidden_in);
+        let (src, dst) = (draft.source.unwrap_or(self.program.final_hidden), draft.hidden_in);
         let (x, y) = pair(&mut self.buffers, src, dst);
         y.copy_from_slice(x);
     }
@@ -809,6 +810,22 @@ impl Engine {
             }
             Op::HyperWrite { streams, branch, gains, hidden, dst, .. } => {
                 self.run_hyper_write(*streams, *branch, *gains, *hidden, *dst);
+            }
+            Op::StreamMatvec { matrix, src, dst, hc_count, hidden } => {
+                let m = self.weights.matrix(matrix)?;
+                let (x, y) = pair(&mut self.buffers, *src, *dst);
+                for s in 0..*hc_count {
+                    m.apply(&x[s * *hidden..(s + 1) * *hidden], &mut y[s * *hidden..(s + 1) * *hidden]);
+                }
+                self.quantize(*dst);
+            }
+            Op::StreamBroadcastAdd { embed, streams, hidden, dst } => {
+                let e = self.buffers[*embed].clone();
+                let (s, d) = pair(&mut self.buffers, *streams, *dst);
+                for (i, o) in d.iter_mut().enumerate() {
+                    *o = s[i] + e[i % *hidden];
+                }
+                self.quantize(*dst);
             }
         }
         Ok(())

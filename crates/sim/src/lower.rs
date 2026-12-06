@@ -119,6 +119,9 @@ fn buffer_groups(program: &Program) -> (Vec<usize>, Vec<bool>) {
     let mut kept = vec![program.logits, program.final_hidden];
     if let Some(draft) = &program.draft {
         kept.extend([draft.hidden_in, draft.hidden_out, draft.logits]);
+        // The draft head is fed from a main buffer of its own when it is not the final
+        // hidden state: Qwen4's reads the residual streams, which must outlive the body.
+        kept.extend(draft.source.iter().copied());
         kept.extend(draft.ops.iter().flat_map(|i| { let (r, w) = i.op.buffers(); r.into_iter().chain(w) }));
     }
     if let Some(image) = program.codes() {
@@ -187,6 +190,7 @@ fn matrices_of(program: &Program, op: &Op) -> Vec<(String, usize, usize)> {
             }
             list
         }
+        Op::StreamMatvec { matrix, hidden, .. } => vec![(matrix.clone(), *hidden as usize, *hidden as usize)],
         Op::SigmoidMoe { prefix, src, experts, intermediate, shared_intermediate, .. } => {
             let hidden = program.buffers[*src];
             let mut list = vec![
@@ -362,6 +366,8 @@ fn buffers_read(op: &Op) -> Vec<usize> {
         Op::StreamInit { src, .. } => vec![*src],
         Op::HyperMix { src, .. } => vec![*src],
         Op::HyperWrite { streams, branch, gains, .. } => vec![*streams, *branch, *gains],
+        Op::StreamMatvec { src, .. } => vec![*src],
+        Op::StreamBroadcastAdd { embed, streams, .. } => vec![*embed, *streams],
     }
 }
 
@@ -2174,8 +2180,11 @@ impl Layout {
 
     pub fn feed_draft<O: BlockOps>(&self, ops: &mut O, program: &Program, from_main: bool) {
         let Some(draft) = &program.draft else { return };
-        let source = if from_main { program.final_hidden } else { draft.hidden_out };
-        ops.copy_part(self.reg(source), 0.into(), self.reg(draft.hidden_in), 0.into(), (program.hidden as u32).into());
+        // Qwen4's draft head reads the residual streams, not the final hidden state, and
+        // its streams are longer than the hidden state: take the source buffer's length.
+        let source = if from_main { draft.source.unwrap_or(program.final_hidden) } else { draft.hidden_out };
+        let len = program.buffers[source] as u32;
+        ops.copy_part(self.reg(source), 0.into(), self.reg(draft.hidden_in), 0.into(), len.into());
     }
 
     fn load_rope<O: BlockOps>(&self, ops: &mut O, program: &Program, position: O::N) {
@@ -2345,6 +2354,30 @@ impl Layout {
                     ops.scale(scalar, self.reg(*branch), scaled, hidden.into());
                     ops.copy_part(self.reg(*streams), s * hidden, st, zero, hidden.into());
                     ops.add(st, scaled, sum, hidden.into());
+                    ops.copy_part(sum, zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::StreamMatvec { matrix, src, dst, hc_count, hidden } => {
+                // The same matrix over every stream in turn: each stream through a pair of
+                // temporaries, since a product reads its whole source and writes its whole
+                // destination.
+                let hidden = *hidden as u32;
+                let weight = self.weights[matrix];
+                let (vin, vout) = (t[58], t[59]);
+                ops.each((*hc_count as u32).into(), |ops, s| {
+                    ops.copy_part(self.reg(*src), s * hidden, vin, zero, hidden.into());
+                    ops.matvec(matrix, weight, zero, vin, vout, hidden, hidden);
+                    ops.copy_part(vout, zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::StreamBroadcastAdd { embed, streams, hidden, dst } => {
+                let hidden = *hidden as u32;
+                let count = (program.buffers[*dst] / hidden as usize) as u32;
+                let (ea, sa, sum) = (t[58], t[59], t[60]);
+                ops.each(count.into(), |ops, s| {
+                    ops.copy_part(self.reg(*embed), zero, ea, zero, hidden.into());
+                    ops.copy_part(self.reg(*streams), s * hidden, sa, zero, hidden.into());
+                    ops.add(ea, sa, sum, hidden.into());
                     ops.copy_part(sum, zero, self.reg(*dst), s * hidden, hidden.into());
                 });
             }

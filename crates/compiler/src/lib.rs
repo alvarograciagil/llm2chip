@@ -76,6 +76,13 @@ pub enum Op {
     HyperMix { src: Buf, norm: String, down: String, up: String, inject: Option<String>, hc_count: usize, hidden: usize, lowrank: usize, mixed: Buf, gains: Option<Buf> },
     /// Write a sub-block's output back into the streams: each stream gains `gains[s] · branch`.
     HyperWrite { streams: Buf, branch: Buf, gains: Buf, hc_count: usize, hidden: usize, dst: Buf },
+    /// A `[hidden, hidden]` matrix applied to each of the `hc_count` streams of `src` in
+    /// turn, one after another, into `dst`: Qwen4's MTP head projects every residual
+    /// stream with the same weights.
+    StreamMatvec { matrix: String, src: Buf, dst: Buf, hc_count: usize, hidden: usize },
+    /// Adds a vector of length `hidden` to every stream block of `streams`: the MTP head's
+    /// embedding projection, broadcast over the residual streams it joins.
+    StreamBroadcastAdd { embed: Buf, streams: Buf, hidden: usize, dst: Buf },
 }
 
 impl Op {
@@ -102,6 +109,8 @@ impl Op {
             Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
             Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
             Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
+            Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
         }
     }
 }
@@ -200,6 +209,10 @@ pub struct DraftProgram {
     pub logits_from: usize,
     pub logits: Buf,
     pub kv_slot: usize,
+    /// The main program's buffer the draft head's input is copied from, when it is not the
+    /// final hidden state: Qwen4's draft head reads the residual streams, not the mixed
+    /// vector the head sees.
+    pub source: Option<Buf>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -935,7 +948,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
         let hidden_out = e.norm("Final norm", output, "mtp.norm".into(), hidden, hidden);
         let logits = e.matvec("Vocabulary output", "lm_head".into(), hidden_out, vocab);
         let ops = std::mem::replace(&mut e.program.ops, main_ops);
-        e.program.draft = Some(DraftProgram { ops, hidden_in, hidden_out, logits_from, logits, kv_slot });
+        e.program.draft = Some(DraftProgram { ops, hidden_in, hidden_out, logits_from, logits, kv_slot, source: None });
     }
     Ok(e.program)
 }
@@ -949,7 +962,9 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
 /// Two Qwen4 pieces are not compiled yet, so this is exact only while they do not bind:
 /// the Qwen Sparse Attention indexer is not selected over (full-attention layers attend
 /// over every cached key, which is exact while `indexer_budget` covers the context), and
-/// the per-layer n-gram embedding and the MTP draft head are left out.
+/// the per-layer n-gram embedding is left out. The MTP draft head is compiled: it fuses
+/// the next token's embedding with the residual streams, runs one attention layer inside
+/// the streams, and shares the vocabulary head.
 pub fn compile_qwen4(config: &str) -> Result<Program, String> {
     let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
     let text = config.get("text_config").unwrap_or(&config);
@@ -1087,6 +1102,82 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
     e.program.final_hidden = final_hidden;
     let logits = e.matvec("Vocabulary output", "lm_head".into(), final_hidden, vocab);
     e.program.logits = logits;
+
+    // The MTP draft head: the next token's embedding and the residual streams are fused
+    // into new streams, one attention layer runs inside them, and a mixer combines the
+    // streams for the shared vocabulary head. The draft consumes and returns the streams,
+    // not the mixed vector, so its input is copied from the streams the body ends with.
+    if text.get("mtp_num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        let main_ops = std::mem::take(&mut e.program.ops);
+        let source = s;
+        let hidden_in = e.buf(streams);
+        let token = e.buf(hidden);
+        e.op("Read embedding", Op::EmbRead { table: "model.embed_tokens".into(), dst: token });
+        let en = e.norm("Normalize embedding", token, "mtp.pre_fc_norm_embedding".into(), hidden, hidden);
+        let fe = e.matvec("Embedding projection", "mtp.fc_embedding".into(), en, hidden);
+        let hn = e.norm("Normalize state", hidden_in, "mtp.pre_fc_norm_hidden".into(), streams, streams);
+        let fh = e.buf(streams);
+        e.op("State projection", Op::StreamMatvec { matrix: "mtp.fc_hidden".into(), src: hn, dst: fh, hc_count, hidden });
+        let fused = e.buf(streams);
+        e.op("Join embedding and state", Op::StreamBroadcastAdd { embed: fe, streams: fh, hidden, dst: fused });
+
+        let kv_slot = e.program.kv_slots.len();
+        let prefix = "mtp.layers.0";
+        let hc = |n: &str| format!("{prefix}.{n}_hyper_connection");
+        let mixed = e.buf(hidden);
+        let gains = e.buf(hc_count);
+        e.op("Attention hyper-connection", Op::HyperMix {
+            src: fused,
+            norm: format!("{}.hc_norm", hc("attn")),
+            down: format!("{}.input_mix_weight_down", hc("attn")),
+            up: format!("{}.input_mix_weight_up", hc("attn")),
+            inject: Some(format!("{}.block_inject_weight", hc("attn"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed,
+            gains: Some(gains),
+        });
+        let branch = emit_attention(&mut e, &shape, prefix, mixed);
+        let written = e.buf(streams);
+        e.op("Write attention branch", Op::HyperWrite { streams: fused, branch, gains, hc_count, hidden, dst: written });
+
+        let mixed2 = e.buf(hidden);
+        let gains2 = e.buf(hc_count);
+        e.op("MLP hyper-connection", Op::HyperMix {
+            src: written,
+            norm: format!("{}.hc_norm", hc("mlp")),
+            down: format!("{}.input_mix_weight_down", hc("mlp")),
+            up: format!("{}.input_mix_weight_up", hc("mlp")),
+            inject: Some(format!("{}.block_inject_weight", hc("mlp"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: mixed2,
+            gains: Some(gains2),
+        });
+        let down = emit_feed_forward(&mut e, &shape, prefix, mixed2);
+        let hidden_out = e.buf(streams);
+        e.op("Write mlp branch", Op::HyperWrite { streams: written, branch: down, gains: gains2, hc_count, hidden, dst: hidden_out });
+
+        let combined = e.buf(hidden);
+        e.op("Combine streams", Op::HyperMix {
+            src: hidden_out,
+            norm: "mtp.hyper_connection_mixer.hc_norm".into(),
+            down: "mtp.hyper_connection_mixer.input_mix_weight_down".into(),
+            up: "mtp.hyper_connection_mixer.input_mix_weight_up".into(),
+            inject: None,
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: combined,
+            gains: None,
+        });
+        let logits_from = e.program.ops.len();
+        let logits = e.matvec("Vocabulary output", "lm_head".into(), combined, vocab);
+        let ops = std::mem::replace(&mut e.program.ops, main_ops);
+        e.program.draft = Some(DraftProgram { ops, hidden_in, source: Some(source), hidden_out, logits_from, logits, kv_slot });
+    }
     Ok(e.program)
 }
 
@@ -1208,6 +1299,8 @@ mod tests {
                 Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
                 Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
                 Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
+                Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
             };
             for r in reads {
                 assert!(written[r], "{} reads a buffer never written", inst.name);
@@ -1227,6 +1320,23 @@ mod tests {
         assert!(program.ops.iter().any(|i| matches!(i.op, Op::StreamInit { hc_count: 4, .. })));
         assert!(program.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() >= 2);
         assert!(program.ops.iter().any(|i| matches!(i.op, Op::HyperWrite { .. })));
+    }
+
+    #[test]
+    fn qwen4_compiles_its_mtp_draft_head_over_the_streams() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        let draft = program.draft.as_ref().expect("the checkpoint carries an MTP head");
+        // The draft reads the residual streams, not the mixed vector, and returns streams.
+        let source = draft.source.expect("a draft head fed from a main buffer");
+        assert_eq!(program.buffers[source], program.buffers[draft.hidden_in]);
+        assert_eq!(program.buffers[draft.hidden_out], program.buffers[draft.hidden_in]);
+        assert_eq!(program.buffers[draft.hidden_in], 4 * 2048);
+        // The fused input: a norm and a projection each, then the per-stream projection.
+        assert!(draft.ops.iter().any(|i| matches!(&i.op, Op::StreamMatvec { matrix, .. } if matrix == "mtp.fc_hidden")));
+        assert!(draft.ops.iter().any(|i| matches!(i.op, Op::StreamBroadcastAdd { .. })));
+        // One attention layer inside the streams, then the mixer, then the shared head.
+        assert!(draft.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() == 3);
+        assert!(draft.ops.iter().any(|i| matches!(&i.op, Op::Matvec { matrix, .. } if matrix == "lm_head")));
     }
 }
 

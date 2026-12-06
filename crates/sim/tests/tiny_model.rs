@@ -39,9 +39,10 @@ fn make_moe_checkpoint(dir: &Path) {
 }
 
 /// A two-layer Qwen4 (one Gated DeltaNet, one full attention) with the gated residual
-/// streams, small enough to build and run in a test. No n-gram embedding or MTP head:
-/// stage one compiles neither. hidden 8, vocab 16, query 16, kv 8, conv_dim 48,
-/// value_dim 16, 4 experts of 8, hc_count 2, lowrank 4, streams 16.
+/// streams, small enough to build and run in a test. The MTP head is written but only
+/// compiled when `mtp_num_hidden_layers` is set to 1; no n-gram embedding: it is not
+/// compiled yet. hidden 8, vocab 16, query 16, kv 8, conv_dim 48,
+/// value_dim 16, 4 experts of 8, hc_count 2, lowrank 8, streams 16.
 fn qwen4_tiny_config() -> String {
     serde_json::json!({
         "model_type": "qwen4_moe",
@@ -116,6 +117,37 @@ fn make_qwen4_checkpoint(dir: &Path) {
     w.floats("model.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
     w.matrix("model.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
     w.matrix("model.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
+    // The MTP draft head: the fused input, one attention layer inside the streams, the
+    // mixer, and the shared vocabulary head.
+    w.floats("mtp.pre_fc_norm_embedding.weight", &[1.0; 8]);
+    w.floats("mtp.pre_fc_norm_hidden.weight", &[1.0; 16]);
+    w.matrix("mtp.fc_embedding", 8, 8, &mut rng);
+    w.matrix("mtp.fc_hidden", 8, 8, &mut rng);
+    let p = |s: &str| format!("mtp.layers.0.{s}");
+    for n in ["attn_hyper_connection", "mlp_hyper_connection"] {
+        let h = p(n);
+        w.floats(&format!("{h}.hc_norm.weight"), &[1.0; 16]);
+        w.matrix(&format!("{h}.input_mix_weight_down"), 8, 16, &mut rng);
+        w.matrix(&format!("{h}.input_mix_weight_up"), 16, 8, &mut rng);
+        w.matrix(&format!("{h}.block_inject_weight"), 2, 16, &mut rng);
+    }
+    w.matrix(&p("mlp.gate"), 4, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.gate_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.up_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.down_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.gate_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.up_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.down_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert_gate"), 1, 8, &mut rng);
+    w.matrix(&p("self_attn.q_proj"), 32, 8, &mut rng);
+    w.matrix(&p("self_attn.k_proj"), 8, 8, &mut rng);
+    w.matrix(&p("self_attn.v_proj"), 8, 8, &mut rng);
+    w.matrix(&p("self_attn.o_proj"), 8, 16, &mut rng);
+    w.floats(&format!("{}.weight", p("self_attn.q_norm")), &[1.0; 8]);
+    w.floats(&format!("{}.weight", p("self_attn.k_norm")), &[1.0; 8]);
+    w.floats("mtp.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
+    w.matrix("mtp.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
+    w.matrix("mtp.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
     w.write(&dir.join("model.safetensors"));
 }
 
@@ -158,6 +190,38 @@ fn qwen4_runs_on_the_gates_and_matches_the_exact_engine() {
         }
     }
     assert!(checked > 0, "no buffers were compared");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The Qwen4 MTP draft head on the gates: fed from the residual streams — not the mixed
+/// vector — it fuses the next token, runs its attention layer inside the streams, and its
+/// logits must match the exact engine bit for bit.
+#[test]
+fn qwen4_draft_head_runs_on_the_gates() {
+    let config = qwen4_tiny_config().replace(r#""mtp_num_hidden_layers":0"#, r#""mtp_num_hidden_layers":1"#);
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-mtp-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let draft = program.draft.as_ref().expect("the config asks for an MTP head");
+    let tokens = [3u32, 7];
+    let next = 5u32;
+
+    let mut vm = ExactEngine::new(compiler::compile_qwen4(&config).unwrap(), Weights::open(&dir).unwrap(), 16).unwrap().with_weights_in_registers();
+    for (position, token) in tokens.iter().enumerate() {
+        vm.step(*token, position + 1 == tokens.len()).unwrap();
+    }
+    vm.feed_draft_from_main();
+    vm.draft(next, true).unwrap();
+
+    let c = DieConfig { reg_bits: 10, index_bits: 9, ..die_config() };
+    let GateRun { mut sim, layout, code, .. } = gates_after(&program, &dir, c, &tokens);
+    enter(&mut sim, &code, ENTRY_FEED_FROM_MAIN, next, 0);
+    enter(&mut sim, &code, ENTRY_DRAFT, next, 0);
+    enter(&mut sim, &code, ENTRY_DRAFT_LOGITS, next, 0);
+    for index in 0..program.vocab as u32 {
+        let (mantissa, _) = read_block_value(&mut sim, c, layout.register_of(draft.logits), index);
+        assert_eq!(mantissa, vm.mantissa(vm.register_of(draft.logits), index), "elemento {index}");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 
