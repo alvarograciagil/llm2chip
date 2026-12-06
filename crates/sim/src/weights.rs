@@ -263,7 +263,8 @@ impl Weights {
         if t.dtype == "U32" {
             let (scales, ts) = self.bytes(&format!("{name}.scales"))?;
             let (biases, _) = self.bytes(&format!("{name}.biases"))?;
-            return Ok(Matrix { rows, owner: self, name: name.to_string(), source: Source::Packed { words_per_row: last[0], groups: *ts.shape.last().unwrap_or(&1), words: bytes, scales, biases } });
+            let format = ScaleFormat::of(&ts.dtype).ok_or_else(|| format!("{name}: type {} of the scales is not supported", ts.dtype))?;
+            return Ok(Matrix { rows, owner: self, name: name.to_string(), source: Source::Packed { words_per_row: last[0], groups: *ts.shape.last().unwrap_or(&1), words: bytes, scales, biases, format } });
         }
         let format = Plain::parse(&t.dtype).ok_or_else(|| format!("{name}: type {} is not supported", t.dtype))?;
         // Integer checkpoints may carry the factor that turns codes into real values.
@@ -336,8 +337,29 @@ impl Plain {
 
 enum Source<'a> {
     /// MLX affine quantisation: every weight is `q · scale + bias`, per group of columns.
-    Packed { words_per_row: usize, groups: usize, words: &'a [u8], scales: &'a [u8], biases: &'a [u8] },
+    /// The scales and biases carry their own type: the FP16 converters write F16, and the
+    /// oQ converters write BF16.
+    Packed { words_per_row: usize, groups: usize, words: &'a [u8], scales: &'a [u8], biases: &'a [u8], format: ScaleFormat },
     Plain { format: Plain, bytes: &'a [u8], factor: f32 },
+}
+
+/// The type of a packed matrix's scales and biases.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ScaleFormat {
+    F16,
+    Bf16,
+    F32,
+}
+
+impl ScaleFormat {
+    fn of(dtype: &str) -> Option<Self> {
+        match dtype {
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::Bf16),
+            "F32" => Some(Self::F32),
+            _ => None,
+        }
+    }
 }
 
 /// The codes of a row in the cells, and each group's scale and bias.
@@ -353,8 +375,12 @@ pub struct Matrix<'a> {
 type Requant = (WeightFormat, Arc<Reference>);
 
 #[inline]
-fn half_at(bytes: &[u8], index: usize) -> f32 {
-    f16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]).to_f32()
+fn scale_at(bytes: &[u8], index: usize, format: ScaleFormat) -> f32 {
+    match format {
+        ScaleFormat::F16 => f16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]).to_f32(),
+        ScaleFormat::Bf16 => half::bf16::from_le_bytes([bytes[2 * index], bytes[2 * index + 1]]).to_f32(),
+        ScaleFormat::F32 => f32::from_le_bytes([bytes[4 * index], bytes[4 * index + 1], bytes[4 * index + 2], bytes[4 * index + 3]]),
+    }
 }
 
 const AFFINE_EXTRA: i32 = 4;
@@ -379,13 +405,13 @@ impl Matrix<'_> {
     fn decode_into(&self, index: usize, y: &mut [f32]) {
         let cols = y.len();
         match &self.source {
-            Source::Packed { words_per_row, groups, words, scales, biases } => {
+            Source::Packed { words_per_row, groups, words, scales, biases, format } => {
                 let group_size = cols / groups;
                 let bits = words_per_row * 32 / cols;
                 let row = &words[index * words_per_row * 4..(index + 1) * words_per_row * 4];
                 for g in 0..*groups {
-                    let scale = half_at(scales, index * groups + g);
-                    let bias = half_at(biases, index * groups + g);
+                    let scale = scale_at(scales, index * groups + g, *format);
+                    let bias = scale_at(biases, index * groups + g, *format);
                     for j in 0..group_size {
                         let at = g * group_size + j;
                         let q = packed_code(row, at, bits);
@@ -441,13 +467,13 @@ impl Matrix<'_> {
 
     fn reference(&self, cols: usize, format: &WeightFormat) -> Reference {
         let (min, max) = match &self.source {
-            Source::Packed { words_per_row, groups, scales, biases, .. } => {
+            Source::Packed { words_per_row, groups, scales, biases, format, .. } => {
                 let top = ((1u32 << (words_per_row * 32 / cols)) - 1) as f32;
                 (0..self.rows * groups)
                     .into_par_iter()
                     .with_min_len(4096)
                     .map(|i| {
-                        let (scale, bias) = (half_at(scales, i), half_at(biases, i));
+                        let (scale, bias) = (scale_at(scales, i, *format), scale_at(biases, i, *format));
                         let end = top * scale + bias;
                         (bias.min(end), bias.max(end))
                     })
@@ -523,8 +549,8 @@ impl Matrix<'_> {
             return;
         }
         match &self.source {
-            Source::Packed { words_per_row, groups, words, scales, biases } => {
-                if let Some(accelerator) = self.gpu_for(y.len() * cols) {
+            Source::Packed { words_per_row, groups, words, scales, biases, format } => {
+                if let Some(accelerator) = self.gpu_for(y.len() * cols).filter(|_| *format == ScaleFormat::F16) {
                     let tensor = PackedTensor { words, scales, biases, bits: (words_per_row * 32 / cols) as u32, stride: words_per_row * 4, groups: *groups };
                     if accelerator.float_product(&tensor, first, x, y) {
                         self.owner.gpu_products.fetch_add(1, Ordering::Relaxed);
@@ -545,7 +571,7 @@ impl Matrix<'_> {
                             8 => dot_bytes(&row[g * group_size..(g + 1) * group_size], xs),
                             _ => xs.iter().enumerate().map(|(j, v)| packed_code(row, g * group_size + j, bits) as f32 * v).sum(),
                         };
-                        total += dot * half_at(scales, r * groups + g) + half_at(biases, r * groups + g) * sums[g];
+                        total += dot * scale_at(scales, r * groups + g, *format) + scale_at(biases, r * groups + g, *format) * sums[g];
                     }
                     *out = total;
                 });
@@ -566,13 +592,13 @@ impl Matrix<'_> {
         if let Some(largest) = self.owner.largest.lock().expect("maximum cache").get(&self.name) {
             return *largest;
         }
-        let Source::Packed { words_per_row, groups, scales, biases, .. } = &self.source else { return 0.0 };
+        let Source::Packed { words_per_row, groups, scales, biases, format, .. } = &self.source else { return 0.0 };
         let top = ((1u32 << (words_per_row * 32 / cols)) - 1) as f32;
         let largest = (0..self.rows * groups)
             .into_par_iter()
             .with_min_len(4096)
             .map(|i| {
-                let (scale, bias) = (half_at(scales, i), half_at(biases, i));
+                let (scale, bias) = (scale_at(scales, i, *format), scale_at(biases, i, *format));
                 bias.abs().max((top * scale + bias).abs())
             })
             .reduce(|| 0.0, f32::max);
@@ -586,13 +612,13 @@ impl Matrix<'_> {
             return exponent_of(reference.largest());
         }
         match &self.source {
-            Source::Packed { words_per_row, groups, scales, biases, .. } => {
+            Source::Packed { words_per_row, groups, scales, biases, format, .. } => {
                 let top = ((1u32 << (words_per_row * 32 / cols)) - 1) as f32;
                 let largest = (0..self.rows * groups)
                     .into_par_iter()
                     .with_min_len(4096)
                     .map(|i| {
-                        let (scale, bias) = (half_at(scales, i), half_at(biases, i));
+                        let (scale, bias) = (scale_at(scales, i, *format), scale_at(biases, i, *format));
                         bias.abs().max((top * scale + bias).abs())
                     })
                     .reduce(|| 0.0, f32::max);
@@ -614,14 +640,14 @@ impl Matrix<'_> {
             return Ok(self.row(index, cols)?.iter().map(|v| ((*v as f64 * scale).round() as i64).clamp(-limit, limit)).collect());
         }
         match &self.source {
-            Source::Packed { words_per_row, groups, words, scales, biases } => {
+            Source::Packed { words_per_row, groups, words, scales, biases, format } => {
                 let group_size = cols / groups;
                 let bits = words_per_row * 32 / cols;
                 let row = &words[index * words_per_row * 4..(index + 1) * words_per_row * 4];
                 let factor = fixed_factor(exponent, fraction);
                 let mut out = Vec::with_capacity(cols);
                 for g in 0..*groups {
-                    let (scale, bias) = affine_integers(half_at(scales, index * groups + g), half_at(biases, index * groups + g), factor);
+                    let (scale, bias) = affine_integers(scale_at(scales, index * groups + g, *format), scale_at(biases, index * groups + g, *format), factor);
                     for j in 0..group_size {
                         let at = g * group_size + j;
                         let q = packed_code(row, at, bits);
@@ -688,7 +714,7 @@ impl Matrix<'_> {
                 .collect();
             return Ok((codes, factors));
         }
-        if let Source::Packed { words_per_row, groups, words, scales, biases } = &self.source {
+        if let Source::Packed { words_per_row, groups, words, scales, biases, format } = &self.source {
             if self.requant(cols).is_none() {
                 let group_size = cols / groups;
                 let width = words_per_row * 32 / cols;
@@ -699,7 +725,7 @@ impl Matrix<'_> {
                 let codes = (0..cols).map(|at| code(at) as i64 - middle).collect();
                 let factors = (0..*groups)
                     .map(|g| {
-                        let (scale, bias) = affine_integers(half_at(scales, index * groups + g), half_at(biases, index * groups + g), factor);
+                        let (scale, bias) = affine_integers(scale_at(scales, index * groups + g, *format), scale_at(biases, index * groups + g, *format), factor);
                         (scale, bias + scale * middle)
                     })
                     .collect();
@@ -735,7 +761,7 @@ impl Matrix<'_> {
             });
             return sums;
         }
-        let Source::Packed { words_per_row, groups, words, scales, biases } = &self.source else {
+        let Source::Packed { words_per_row, groups, words, scales, biases, format } = &self.source else {
             return self.exact_sums(first, rows, x, exponent, bits);
         };
         if self.requant(cols).is_some() {
@@ -744,7 +770,7 @@ impl Matrix<'_> {
         let mut sums = vec![0i64; rows];
         let fraction = bits as i32 - 1;
         let fits_int = |largest: f32| (largest as f64) * 2f64.powi(fraction + AFFINE_EXTRA - exponent as i32) < (1u64 << 30) as f64;
-        if let Some(accelerator) = self.gpu_for(rows * cols).filter(|_| fits_int(self.largest_weight(cols))) {
+        if let Some(accelerator) = self.gpu_for(rows * cols).filter(|_| *format == ScaleFormat::F16 && fits_int(self.largest_weight(cols))) {
             let tensor = PackedTensor { words, scales, biases, bits: (words_per_row * 32 / cols) as u32, stride: words_per_row * 4, groups: *groups };
             if accelerator.exact_product(&tensor, first, x, ExactScale { shift: fraction + AFFINE_EXTRA - exponent as i32, limit: 0 }, &mut sums) {
                 self.owner.gpu_products.fetch_add(1, Ordering::Relaxed);
@@ -760,7 +786,7 @@ impl Matrix<'_> {
             let row = &words[r * stride..(r + 1) * stride];
             let mut total = 0i64;
             for (g, xs) in x.chunks_exact(group_size).enumerate() {
-                let (scale, bias) = affine_integers(half_at(scales, r * groups + g), half_at(biases, r * groups + g), factor);
+                let (scale, bias) = affine_integers(scale_at(scales, r * groups + g, *format), scale_at(biases, r * groups + g, *format), factor);
                 let (mut dot, mut sum) = (0i64, 0i64);
                 for (j, v) in xs.iter().enumerate() {
                     let at = g * group_size + j;
@@ -799,9 +825,9 @@ impl Matrix<'_> {
             return sums;
         }
         match &self.source {
-            Source::Packed { words_per_row, groups, words, scales, biases } => {
+            Source::Packed { words_per_row, groups, words, scales, biases, format } => {
                 let fits_int = |largest: f32| (largest as f64) * 2f64.powi(fraction + AFFINE_EXTRA - exponent as i32) < (1u64 << 30) as f64;
-                if let Some(accelerator) = self.gpu_for(rows * cols).filter(|_| fits_int(self.largest_weight(cols))) {
+                if let Some(accelerator) = self.gpu_for(rows * cols).filter(|_| *format == ScaleFormat::F16 && fits_int(self.largest_weight(cols))) {
                     let tensor = PackedTensor { words, scales, biases, bits: (words_per_row * 32 / cols) as u32, stride: words_per_row * 4, groups: *groups };
                     if accelerator.exact_product(&tensor, first, x, ExactScale { shift: fraction + AFFINE_EXTRA - exponent as i32, limit }, &mut sums) {
                         self.owner.gpu_products.fetch_add(1, Ordering::Relaxed);
@@ -825,7 +851,7 @@ impl Matrix<'_> {
                                 *c = packed_code(row, g * group_size + j, bits);
                             }
                         }
-                        let (scale, bias) = affine_integers(half_at(scales, r * groups + g), half_at(biases, r * groups + g), factor);
+                        let (scale, bias) = affine_integers(scale_at(scales, r * groups + g, *format), scale_at(biases, r * groups + g, *format), factor);
                         total += dot_affine(&code, xs, scale, bias, limit);
                     }
                     *out = total;
