@@ -369,6 +369,8 @@ fn buffers_read(op: &Op) -> Vec<usize> {
         Op::StreamMatvec { src, .. } => vec![*src],
         Op::StreamBroadcastAdd { embed, streams, .. } => vec![*embed, *streams],
         Op::Ple { src, .. } => vec![*src],
+        Op::QsaIndex { src, .. } => vec![*src],
+        Op::QsaAttn { query, .. } => vec![*query],
     }
 }
 
@@ -2387,6 +2389,13 @@ impl Layout {
                 // table is read row by row from memory the die does not carry, which is
                 // the engine's job, not the gates'.
                 return Err("the n-gram embedding reads a sharded table the gates do not carry".into());
+            }
+            Op::QsaIndex { .. } | Op::QsaAttn { .. } => {
+                // The selection is a top-k over scores of every cached block: a choice
+                // that changes with the token, which the gates' fixed attention does not
+                // make. The engine runs Qwen4's sparse attention; the gates attend over
+                // every cached key.
+                return Err("the sparse attention's key selection is the engine's, not the gates'".into());
             }
             Op::EmbRead { dst, .. } if self.from_image.get() => {
                 let output = program.rows().ok_or("this model does not read images")?.output;

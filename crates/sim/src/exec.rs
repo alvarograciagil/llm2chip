@@ -129,6 +129,15 @@ struct PleState {
     conv: Vec<f32>,
 }
 
+/// One Qwen Sparse Attention layer's indexer state: the raw keys cached in token order,
+/// the rotary positions they took, and the token selection the latest step made.
+struct QsaState {
+    keys: Vec<f32>,
+    positions: Vec<[u64; 3]>,
+    selected: Vec<bool>,
+    active: bool,
+}
+
 pub struct Engine {
     program: Program,
     weights: Weights,
@@ -139,6 +148,8 @@ pub struct Engine {
     conv: Vec<Vec<f32>>,
     /// One entry per PLE layer, in the order its slot numbers them.
     ple: Vec<PleState>,
+    /// One entry per sparse-attention layer, in the order its slot numbers them.
+    qsa: Vec<QsaState>,
     position: u64,
     numeric: Numeric,
     inverse_freq: [Vec<f32>; 2],
@@ -183,6 +194,34 @@ fn round_block(values: &mut [f32], bits: u32) {
     }
 }
 
+/// The position rotary frequency `i` follows among the three, as `Engine::frequency_position`.
+fn frequency_position_in(i: usize, mrope: Option<[usize; 3]>, positions: &[u64; 3]) -> u64 {
+    match mrope {
+        Some([_, rows, _]) if i % 3 == 1 && i < 3 * rows => positions[1],
+        Some([_, _, cols]) if i % 3 == 2 && i < 3 * cols => positions[2],
+        _ => positions[0],
+    }
+}
+
+/// The rotary transform of the leading dimensions of `x`, as the Rope operation applies
+/// it: each pair `(i, half + i)` turns by the frequency `i` at its position.
+fn rotate_at(x: &mut [f32], freq: &[f32], mrope: Option<[usize; 3]>, positions: [u64; 3]) {
+    let (cos, sin): (Vec<f32>, Vec<f32>) = freq
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let position = frequency_position_in(i, mrope, &positions) as f32;
+            ((position * f).cos(), (position * f).sin())
+        })
+        .unzip();
+    let half = cos.len();
+    let original: Vec<f32> = x[..2 * half].to_vec();
+    for i in 0..half {
+        x[i] = original[i] * cos[i] - original[half + i] * sin[i];
+        x[half + i] = original[half + i] * cos[i] + original[i] * sin[i];
+    }
+}
+
 impl Engine {
     pub fn new(program: Program, weights: Weights, numeric: Numeric) -> Result<Self, String> {
         let mut floats = HashMap::new();
@@ -201,6 +240,7 @@ impl Engine {
                     format!("{prefix}.norm_conv.weight"),
                     format!("{prefix}.conv1d.weight"),
                 ],
+                Op::QsaIndex { q_norm, k_norm, .. } => vec![format!("{q_norm}.weight"), format!("{k_norm}.weight")],
                 _ => vec![],
             };
             for name in names {
@@ -249,6 +289,15 @@ impl Engine {
                 ple.push(PleState { multipliers, offsets, sizes, scale, shard_names, shard_offsets, eos: *eos as i64, history: vec![*eos as i64; *ngram_size - 1], conv });
             }
         }
+        let mut qsa = Vec::new();
+        for inst in program.ops.iter() {
+            if let Op::QsaIndex { slot, .. } = &inst.op {
+                if *slot != qsa.len() {
+                    return Err(format!("the sparse-attention slots are out of order: {slot} after {}", qsa.len()));
+                }
+                qsa.push(QsaState { keys: Vec::new(), positions: Vec::new(), selected: Vec::new(), active: false });
+            }
+        }
         let buffers = program.buffers.iter().map(|len| vec![0f32; *len]).collect();
         let kv = program.kv_slots.iter().map(|s| Kv { keys: Vec::new(), values: Vec::new(), width: s.heads * s.head_dim }).collect();
         let delta = program.delta_slots.iter().map(|len| vec![0f32; *len]).collect();
@@ -268,7 +317,7 @@ impl Engine {
             (0..rotary / 2).map(|i| 1.0 / program.local_rope_theta.unwrap_or(program.rope_theta).powf((2 * i) as f32 / rotary as f32)).collect(),
         ];
         let table_bits = if let Numeric::Block { table_bits, .. } = numeric { table_bits } else { None };
-        Ok(Self { program, weights, floats, buffers, kv, delta, conv, ple, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
+        Ok(Self { program, weights, floats, buffers, kv, delta, conv, ple, qsa, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
     }
 
     /// Everything the recurrent layers remember, one slice per layer.
@@ -297,6 +346,12 @@ impl Engine {
         for p in &mut self.ple {
             p.history.fill(p.eos);
             p.conv.fill(0.0);
+        }
+        for q in &mut self.qsa {
+            q.keys.clear();
+            q.positions.clear();
+            q.selected.clear();
+            q.active = false;
         }
     }
 
@@ -579,11 +634,13 @@ impl Engine {
     /// row takes every third from the second and the column from the third, as far as
     /// their sections reach; time takes the rest.
     fn frequency_position(&self, i: usize) -> u64 {
-        match self.mrope_section {
-            Some([_, rows, _]) if i % 3 == 1 && i < 3 * rows => self.rope_positions[1],
-            Some([_, _, cols]) if i % 3 == 2 && i < 3 * cols => self.rope_positions[2],
-            _ => self.rope_positions[0],
-        }
+        frequency_position_in(i, self.mrope_section, &self.rope_positions)
+    }
+
+    /// The token selection the indexer at `slot` made for the latest step: the keys the
+    /// attention may read, once the selection binds.
+    pub fn qsa_selection(&self, slot: usize) -> Option<&[bool]> {
+        self.qsa.get(slot).filter(|q| q.active).map(|q| q.selected.as_slice())
     }
 
     fn run_op(&mut self, op: &Op, token: u32) -> Result<(), String> {
@@ -895,7 +952,150 @@ impl Engine {
             Op::Ple { .. } => {
                 self.run_ple(op, token)?;
             }
+            Op::QsaIndex { .. } => {
+                self.run_qsa_index(op)?;
+            }
+            Op::QsaAttn { slot, query, head_dim, scale_dim, heads, kv_heads, softcap, index, dst } => {
+                let (slot, query, head_dim, scale_dim, heads, kv_heads, index, dst) = (*slot, *query, *head_dim, *scale_dim, *heads, *kv_heads, *index, *dst);
+                let softcap = *softcap;
+                let kv = &self.kv[slot];
+                let state = &self.qsa[index];
+                let tokens = kv.keys.len() / kv.width;
+                // The keys the indexer selected, or every causal key while it does not
+                // bind: the selection is the same arithmetic, over a smaller set.
+                let allowed: Vec<usize> = if state.active && state.selected.len() == tokens {
+                    (0..tokens).filter(|t| state.selected[*t]).collect()
+                } else {
+                    (0..tokens).collect()
+                };
+                let group = heads / kv_heads;
+                let scale = 1.0 / (scale_dim as f32).sqrt();
+                let q = &self.buffers[query];
+                let f = self.functions;
+                let results: Vec<Vec<f32>> = (0..heads)
+                    .into_par_iter()
+                    .map(|h| {
+                        let kv_head = h / group;
+                        let qh = &q[h * head_dim..(h + 1) * head_dim];
+                        let scores: Vec<f32> = allowed
+                            .iter()
+                            .map(|&t| {
+                                let key = &kv.keys[t * kv.width + kv_head * head_dim..t * kv.width + (kv_head + 1) * head_dim];
+                                let mut s = qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                if let Some(cap) = softcap {
+                                    s = f.tanh(s / cap) * cap;
+                                }
+                                s
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<f32> = scores.iter().map(|s| f.exp(*s - top)).collect();
+                        let sum: f32 = weights.iter().sum();
+                        let inverse = f.reciprocal(sum);
+                        let mut out = vec![0f32; head_dim];
+                        for (t, w) in allowed.iter().zip(&weights) {
+                            let p = *w * inverse;
+                            let value = &kv.values[t * kv.width + kv_head * head_dim..t * kv.width + (kv_head + 1) * head_dim];
+                            out.iter_mut().zip(value).for_each(|(o, v)| *o += p * v);
+                        }
+                        out
+                    })
+                    .collect();
+                for (h, r) in results.iter().enumerate() {
+                    self.buffers[dst][h * head_dim..(h + 1) * head_dim].copy_from_slice(r);
+                }
+                self.quantize(dst);
+            }
         }
+        Ok(())
+    }
+
+    /// Qwen Sparse Attention's indexer for one step: project, normalize and rotate the
+    /// queries, cache the raw key, pool the completed blocks of the key history, and keep
+    /// the top blocks by the summed positive head scores, widened to tokens and joined
+    /// with the incomplete tail. While the history holds no more complete blocks than the
+    /// budget, the selection does not bind and the attention reads every causal key.
+    fn run_qsa_index(&mut self, op: &Op) -> Result<(), String> {
+        let Op::QsaIndex { prefix, src, slot, heads, head_dim, ratio, topk, q_norm, k_norm } = op else { unreachable!() };
+        let (src, slot, heads, head_dim, ratio, topk) = (*src, *slot, *heads, *head_dim, *ratio, *topk);
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+
+        // The projection: query heads, then the one key head, cached raw.
+        let m = self.weights.matrix(&format!("{prefix}.index_qk_proj"))?;
+        let qk = {
+            let x = &self.buffers[src];
+            let mut v = vec![0f32; (heads + 1) * head_dim];
+            m.apply(x, &mut v);
+            v
+        };
+        {
+            let state = &mut self.qsa[slot];
+            state.keys.extend_from_slice(&qk[heads * head_dim..]);
+            state.positions.push(self.rope_positions);
+        }
+
+        // The queries: each head normalized, then rotated at the token's position.
+        let qw = self.floats[&format!("{q_norm}.weight")].clone();
+        let mut queries = vec![vec![0f32; head_dim]; heads];
+        for h in 0..heads {
+            let raw = &qk[h * head_dim..(h + 1) * head_dim];
+            let mean = raw.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            queries[h] = raw.iter().zip(&qw).map(|(r, w)| r * inv * (1.0 + w)).collect();
+            rotate_at(&mut queries[h], &self.inverse_freq[0], self.mrope_section, self.rope_positions);
+        }
+
+        let state = &mut self.qsa[slot];
+        let tokens = state.keys.len() / head_dim;
+        let complete = tokens / ratio;
+        if complete <= topk {
+            // No more complete blocks than the budget: every key is read, the selection
+            // does not bind.
+            state.active = false;
+            return Ok(());
+        }
+
+        // The pooled keys: each complete block's mean, normalized and rotated at its
+        // first token's position, scored against every query head.
+        let kw = self.floats[&format!("{k_norm}.weight")].clone();
+        let mut scores = vec![0f32; complete];
+        for b in 0..complete {
+            let mut pooled = vec![0f32; head_dim];
+            for r in 0..ratio {
+                let key = &state.keys[(b * ratio + r) * head_dim..(b * ratio + r + 1) * head_dim];
+                for (p, &k) in pooled.iter_mut().zip(key) {
+                    *p += k;
+                }
+            }
+            pooled.iter_mut().for_each(|v| *v /= ratio as f32);
+            let mean = pooled.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            let normalized: Vec<f32> = pooled.iter().zip(&kw).map(|(p, w)| p * inv * (1.0 + w)).collect();
+            pooled = normalized;
+            rotate_at(&mut pooled, &self.inverse_freq[0], self.mrope_section, state.positions[b * ratio]);
+            for h in 0..heads {
+                let dot: f32 = queries[h].iter().zip(&pooled).map(|(a, b)| a * b).sum();
+                scores[b] += dot.max(0.0);
+            }
+        }
+        scores.iter_mut().for_each(|v| *v /= (head_dim as f32).sqrt());
+
+        // The top blocks — ties to the lower index — widened to their tokens, and the
+        // incomplete tail after them.
+        let mut order: Vec<usize> = (0..complete).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+        let mut selected = vec![false; tokens];
+        for b in order.iter().take(topk) {
+            for r in 0..ratio {
+                selected[b * ratio + r] = true;
+            }
+        }
+        for t in complete * ratio..tokens {
+            selected[t] = true;
+        }
+        state.selected = selected;
+        state.active = true;
         Ok(())
     }
 

@@ -102,6 +102,25 @@ pub enum Op {
         dilation: usize,
         eos: u32,
     },
+    /// Qwen Sparse Attention's indexer, one full-attention layer: project the vector the
+    /// attention reads into query heads and one key head, normalize and rotate the
+    /// queries, cache the raw key, pool the completed blocks of the key history into one
+    /// key each, and select the top `topk` blocks by the summed positive head scores.
+    /// `slot` picks the engine's state, which the layer's `QsaAttn` reads.
+    QsaIndex {
+        prefix: String,
+        src: Buf,
+        slot: usize,
+        heads: usize,
+        head_dim: usize,
+        ratio: usize,
+        topk: usize,
+        q_norm: String,
+        k_norm: String,
+    },
+    /// Attention like `AttnSum`, but over the tokens the indexer at `index` selected for
+    /// this step — every causal key while the selection does not bind.
+    QsaAttn { slot: usize, query: Buf, head_dim: usize, scale_dim: usize, heads: usize, kv_heads: usize, softcap: Option<f32>, index: usize, dst: Buf },
 }
 
 impl Op {
@@ -131,6 +150,8 @@ impl Op {
             Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
             Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
             Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::QsaIndex { src, .. } => (vec![*src], vec![]),
+            Op::QsaAttn { query, dst, .. } => (vec![*query], vec![*dst]),
         }
     }
 }
@@ -424,10 +445,37 @@ struct PleShape {
     eos: Option<u64>,
 }
 
-fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf) -> Buf {
+/// Qwen Sparse Attention's indexer, for one full-attention layer: the `slot` numbers the
+/// engine's state, the rest come from the config.
+#[derive(Clone, Copy)]
+struct QsaShape {
+    slot: usize,
+    heads: usize,
+    head_dim: usize,
+    ratio: usize,
+    topk: usize,
+}
+
+fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf, qsa: Option<QsaShape>) -> Buf {
     let p = |n: &str| format!("{prefix}.self_attn.{n}");
     let query_len = s.heads * s.head_dim;
     let kv_len = s.kv_heads * s.head_dim;
+    // Qwen4's sparse attention: the indexer picks the keys from the same vector the
+    // attention reads, before the key-value cache takes this token's key.
+    if let Some(q) = qsa {
+        let indexer = format!("{prefix}.self_attn.indexer");
+        e.op("Sparse attention index", Op::QsaIndex {
+            prefix: indexer.clone(),
+            src: normed,
+            slot: q.slot,
+            heads: q.heads,
+            head_dim: q.head_dim,
+            ratio: q.ratio,
+            topk: q.topk,
+            q_norm: format!("{indexer}.q_layernorm"),
+            k_norm: format!("{indexer}.k_layernorm"),
+        });
+    }
     let qg = e.matvec("Q projection", p("q_proj"), normed, query_len * 2);
     let k = e.matvec("K projection", p("k_proj"), normed, kv_len);
     let v = e.matvec("V projection", p("v_proj"), normed, kv_len);
@@ -442,7 +490,10 @@ fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf) -> Buf {
     e.program.kv_slots.push(KvShape { head_dim: s.head_dim, heads: s.kv_heads });
     e.op("Store in the KV cache", Op::KvAppend { slot, key, value: v, window: None });
     let attn = e.buf(query_len);
-    e.op("Attention", Op::AttnSum { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, window: None, softcap: None, dst: attn });
+    match qsa {
+        Some(q) => e.op("Sparse attention", Op::QsaAttn { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, softcap: None, index: q.slot, dst: attn }),
+        None => e.op("Attention", Op::AttnSum { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, window: None, softcap: None, dst: attn }),
+    }
     let gate_on = e.buf(query_len);
     e.op("Gate sigmoid", Op::Sigmoid { src: gate, dst: gate_on });
     let gated = e.buf(query_len);
@@ -922,7 +973,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
 
         let normed = e.norm("Normalize input", x, p("input_layernorm"), hidden, hidden);
         let mixed = match kind.as_str() {
-            "full_attention" => emit_attention(&mut e, &shape, &prefix, normed),
+            "full_attention" => emit_attention(&mut e, &shape, &prefix, normed, None),
             "linear_attention" => {
                 let key_len = key_heads * key_dim;
                 let value_len = value_heads * value_dim;
@@ -972,7 +1023,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
         let kv_slot = e.program.kv_slots.len();
         let prefix = "mtp.layers.0";
         let normed = e.norm("Normalize input", mixed_in, format!("{prefix}.input_layernorm"), hidden, hidden);
-        let attention = emit_attention(&mut e, &shape, prefix, normed);
+        let attention = emit_attention(&mut e, &shape, prefix, normed, None);
         let output = emit_layer_tail(&mut e, &shape, prefix, mixed_in, attention);
         let logits_from = e.program.ops.len();
         let hidden_out = e.norm("Final norm", output, "mtp.norm".into(), hidden, hidden);
@@ -989,13 +1040,16 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
 /// mixture of them and writes its output back, and a final mixer combines the streams for
 /// the head. There is no norm after the streams.
 ///
-/// One Qwen4 piece is not compiled yet, so this is exact only while it does not bind:
-/// the Qwen Sparse Attention indexer is not selected over (full-attention layers attend
-/// over every cached key, which is exact while `indexer_budget` covers the context). The
-/// per-layer n-gram embedding is compiled: it hashes the token history into rows of its
-/// sharded table and adds a gated, convolved branch to the streams. The MTP draft head is
-/// compiled too: it fuses the next token's embedding with the residual streams, runs one
-/// attention layer inside the streams, and shares the vocabulary head.
+/// The Qwen Sparse Attention indexer is compiled: full-attention layers select the top
+/// blocks of their key history by score and attend over them, joining the incomplete
+/// tail, exactly while the selection does not bind (the history holds no more complete
+/// blocks than the budget) does the attention read every causal key. The per-layer n-gram
+/// embedding is compiled too: it hashes the token history into rows of its sharded table
+/// and adds a gated, convolved branch to the streams. The MTP draft head is compiled as
+/// well: it fuses the next token's embedding with the residual streams, runs one attention
+/// layer inside the streams, and shares the vocabulary head — its attention reads every
+/// cached key, exact while the draft's own history stays under the budget, as speculation
+/// keeps it.
 pub fn compile_qwen4(config: &str) -> Result<Program, String> {
     let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
     let text = config.get("text_config").unwrap_or(&config);
@@ -1065,6 +1119,20 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
         Some(shape)
     };
     let mut ple_slot = 0;
+    // Qwen Sparse Attention's indexer: when the config gives it, the full-attention layers
+    // select their keys by score instead of reading every cached one.
+    let qsa_dims = match (
+        text.get("indexer_n_heads").and_then(Value::as_u64),
+        text.get("indexer_head_dim").and_then(Value::as_u64),
+        text.get("indexer_budget").and_then(Value::as_u64),
+        text.get("indexer_compress_ratio").and_then(Value::as_u64),
+    ) {
+        (Some(heads), Some(head_dim), Some(budget), Some(ratio)) if ratio > 0 && budget >= ratio => {
+            Some((heads as usize, head_dim as usize, ratio as usize, (budget as usize) / (ratio as usize)))
+        }
+        _ => None,
+    };
+    let mut qsa_slot = 0;
     let streams = hc_count * hidden;
     let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
     let x = e.buf(hidden);
@@ -1114,7 +1182,14 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
             gains: Some(gains),
         });
         let branch = match kind.as_str() {
-            "full_attention" => emit_attention(&mut e, &shape, &prefix, mixed),
+            "full_attention" => {
+                let q = qsa_dims.map(|(heads, head_dim, ratio, topk)| {
+                    let slot = qsa_slot;
+                    qsa_slot += 1;
+                    QsaShape { slot, heads, head_dim, ratio, topk }
+                });
+                emit_attention(&mut e, &shape, &prefix, mixed, q)
+            }
             "linear_attention" => {
                 let key_len = key_heads * key_dim;
                 let value_len = value_heads * value_dim;
@@ -1219,7 +1294,7 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
             mixed,
             gains: Some(gains),
         });
-        let branch = emit_attention(&mut e, &shape, prefix, mixed);
+        let branch = emit_attention(&mut e, &shape, prefix, mixed, None);
         let written = e.buf(streams);
         e.op("Write attention branch", Op::HyperWrite { streams: fused, branch, gains, hc_count, hidden, dst: written });
 
@@ -1383,6 +1458,8 @@ mod tests {
                 Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
                 Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
                 Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::QsaIndex { src, .. } => (vec![*src], vec![]),
+                Op::QsaAttn { query, dst, .. } => (vec![*query], vec![*dst]),
             };
             for r in reads {
                 assert!(written[r], "{} reads a buffer never written", inst.name);
@@ -1442,6 +1519,35 @@ mod tests {
         }
         // Its branch is added to the streams right after it.
         assert!(matches!(program.ops[index + 1].op, Op::Add { .. }), "{}", program.ops[index + 1].name);
+    }
+
+    #[test]
+    fn qwen4_compiles_its_sparse_attention_indexer_over_every_full_layer() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        let indexed: Vec<&Op> = program
+            .ops
+            .iter()
+            .filter_map(|i| match &i.op {
+                Op::QsaIndex { heads, head_dim, ratio, topk, prefix, .. } => {
+                    assert_eq!((*heads, *head_dim, *ratio, *topk), (4, 128, 4, 512));
+                    assert!(prefix.starts_with("model.layers.") && prefix.ends_with(".self_attn.indexer"));
+                    Some(&i.op)
+                }
+                _ => None,
+            })
+            .collect();
+        // One indexer per full-attention layer, in order, each read by its own attention.
+        assert_eq!(indexed.len(), program.ops.iter().filter(|i| i.layer.is_some() && matches!(&i.op, Op::Matvec { matrix, .. } if matrix.ends_with("self_attn.q_proj"))).count());
+        let slots: Vec<usize> = indexed
+            .iter()
+            .map(|op| if let Op::QsaIndex { slot, .. } = op { *slot } else { unreachable!() })
+            .collect();
+        assert_eq!(slots, (0..indexed.len()).collect::<Vec<_>>());
+        assert!(program.ops.iter().any(|i| matches!(&i.op, Op::QsaAttn { index, .. } if *index == 0)));
+        // The MTP draft head attends over every cached key: its context never reaches the
+        // budget, so the full attention is exact there.
+        let draft = program.draft.as_ref().unwrap();
+        assert!(draft.ops.iter().all(|i| !matches!(i.op, Op::QsaIndex { .. })));
     }
 }
 

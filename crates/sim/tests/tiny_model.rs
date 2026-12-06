@@ -67,6 +67,16 @@ fn qwen4_tiny_config() -> String {
     .to_string()
 }
 
+/// The tiny Qwen4 with Qwen Sparse Attention on its full-attention layer: two query
+/// heads of 8 over one key head, blocks of two keys, a budget of one block — the
+/// selection binds at the fourth token.
+fn qwen4_qsa_config() -> String {
+    qwen4_tiny_config().replace(
+        r#""mtp_num_hidden_layers":0"#,
+        r#""mtp_num_hidden_layers":0,"indexer_n_heads":2,"indexer_head_dim":8,"indexer_budget":2,"indexer_compress_ratio":2"#,
+    )
+}
+
 /// The tiny Qwen4 with its n-gram embedding at layer 0 (`ple_layer_ids` is one-indexed):
 /// two heads of 8, a table of two shards of 12 rows, an eos of 15.
 fn qwen4_ple_config() -> String {
@@ -174,6 +184,13 @@ fn make_qwen4_checkpoint(dir: &Path) {
     w.floats(&format!("{q}.norm_query.weight"), &[1.0; 16]);
     w.floats(&format!("{q}.norm_conv.weight"), &[1.0; 16]);
     w.floats(&format!("{q}.conv1d.weight"), &[0.1; 64]);
+    // Qwen Sparse Attention's indexer of the full-attention layer: the query and key
+    // projection of two heads of 8 plus one key head, and the two norms, only compiled
+    // when the config gives the indexer.
+    let x = "model.layers.1.self_attn.indexer";
+    w.matrix(&format!("{x}.index_qk_proj"), 24, 8, &mut rng);
+    w.floats(&format!("{x}.q_layernorm.weight"), &[1.0; 8]);
+    w.floats(&format!("{x}.k_layernorm.weight"), &[1.0; 8]);
     w.write(&dir.join("model.safetensors"));
 }
 
@@ -390,6 +407,123 @@ fn qwen4_reads_its_n_gram_table_on_the_engine() {
         }
         history.push(token as i64);
         history.drain(..history.len() - (ngram_size - 1));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Qwen4's sparse attention on the engine: while the key history holds no more complete
+/// blocks than the budget, the attention reads every causal key — the same logits as the
+/// model without the indexer. Once the selection binds, the mask is the top blocks by
+/// score widened to their tokens plus the incomplete tail, computed here from the
+/// checkpoint, and the attention reads only those keys.
+#[test]
+fn qwen4_attends_over_the_keys_its_indexer_selected() {
+    use compiler::Op;
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-qsa-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+
+    let weights = Weights::open(&dir).unwrap();
+    let prefix = "model.layers.1.self_attn.indexer";
+    let projection = weights.matrix(&format!("{prefix}.index_qk_proj")).unwrap();
+    let q_norm = weights.floats(&format!("{prefix}.q_layernorm.weight")).unwrap();
+    let k_norm = weights.floats(&format!("{prefix}.k_layernorm.weight")).unwrap();
+    let (heads, head_dim, ratio, topk) = (2usize, 8usize, 2usize, 1usize);
+
+    let plain = qwen4_tiny_config();
+    let sparse = qwen4_qsa_config();
+    let program = compiler::compile_qwen4(&sparse).unwrap();
+    let index = program.ops.iter().position(|i| matches!(i.op, Op::QsaIndex { .. })).expect("the config asks for an indexer");
+    let src = match &program.ops[index].op {
+        Op::QsaIndex { src, .. } => *src,
+        _ => unreachable!(),
+    };
+    let mut dense = Engine::new(compiler::compile_qwen4(&plain).unwrap(), Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let mut selected_engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+
+    // The keys and positions the indexer caches, and the queries it rotates, computed
+    // here as it computes them.
+    let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+        let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let inv = 1.0 / (mean + 1e-6).sqrt();
+        x.iter().zip(w).map(|(v, &g)| v * inv * (1.0 + g)).collect()
+    };
+    let rotate = |x: &mut [f32], position: u64| {
+        // One frequency pair: the rotary takes the first two of the eight dimensions,
+        // and at theta 10000 its single frequency turns by one radian per position.
+        let (c, s) = ((position as f32).cos(), (position as f32).sin());
+        let original = x[..2].to_vec();
+        x[0] = original[0] * c - original[1] * s;
+        x[1] = original[1] * c + original[0] * s;
+    };
+    let mut keys: Vec<Vec<f32>> = Vec::new();
+    let mut positions: Vec<u64> = Vec::new();
+
+    let tokens = [3u32, 7, 5, 2, 9];
+    for (step, &token) in tokens.iter().enumerate() {
+        let dense_logits = dense.step(token, true).unwrap().0.map(|l| l.to_vec());
+        let sparse_logits = selected_engine.step(token, true).unwrap().0.map(|l| l.to_vec());
+        // This step's projection: the queries and the raw key the indexer caches.
+        let mixed = selected_engine.buffer(src).to_vec();
+        let mut qk = vec![0f32; (heads + 1) * head_dim];
+        projection.apply(&mixed, &mut qk);
+        let mut queries: Vec<Vec<f32>> = qk[..heads * head_dim]
+            .chunks_exact(head_dim)
+            .map(|h| {
+                let mut v = rms(h, &q_norm);
+                rotate(&mut v, step as u64);
+                v
+            })
+            .collect();
+        keys.push(qk[heads * head_dim..].to_vec());
+        positions.push(step as u64);
+        let complete = keys.len() / ratio;
+
+        if complete <= topk {
+            // The selection does not bind: both engines read every causal key.
+            assert_eq!(dense_logits, sparse_logits, "los logits difieren antes de que vincule la selección");
+            assert!(selected_engine.qsa_selection(0).is_none(), "la selección se activó temprano en el paso {step}");
+            continue;
+        }
+
+        // The pooled blocks: each one's mean, normalized and rotated at its first
+        // token's position, scored against every query head.
+        let mut scores = vec![0f32; complete];
+        for b in 0..complete {
+            let mut pooled = vec![0f32; head_dim];
+            for r in 0..ratio {
+                for (p, &k) in pooled.iter_mut().zip(&keys[b * ratio + r]) {
+                    *p += k;
+                }
+            }
+            pooled.iter_mut().for_each(|v| *v /= ratio as f32);
+            let normed = rms(&pooled, &k_norm);
+            let mut normed = normed;
+            rotate(&mut normed, positions[b * ratio]);
+            for h in 0..heads {
+                let dot: f32 = queries[h].iter().zip(&normed).map(|(a, b)| a * b).sum();
+                scores[b] += dot.max(0.0);
+            }
+        }
+        scores.iter_mut().for_each(|v| *v /= (head_dim as f32).sqrt());
+
+        // The top blocks by score, ties to the lower index, widened to their tokens, and
+        // the incomplete tail after them.
+        let winner = scores
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)))
+            .map(|(i, _)| i)
+            .expect("there is at least one block");
+        let tokens_count = keys.len();
+        let mut expected = vec![false; tokens_count];
+        for r in 0..ratio {
+            expected[winner * ratio + r] = true;
+        }
+        for t in complete * ratio..tokens_count {
+            expected[t] = true;
+        }
+        assert_eq!(selected_engine.qsa_selection(0), Some(expected.as_slice()), "la selección difiere en el paso {step}");
+        assert_ne!(dense_logits, sparse_logits, "los logits coinciden aunque la atención se restringió en el paso {step}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }
