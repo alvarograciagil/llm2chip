@@ -58,6 +58,7 @@ fn qwen4_tiny_config() -> String {
             "hc_count": 2, "hc_lowrank": 8,
             "layer_types": ["linear_attention", "full_attention"],
             "full_attention_interval": 2, "num_hidden_layers": 2,
+            "output_gate_type": "sigmoid",
             "partial_rotary_factor": 0.25,
             "rope_parameters": { "rope_theta": 10000.0 },
             "max_position_embeddings": 64, "rms_norm_eps": 1e-6,
@@ -466,7 +467,7 @@ fn qwen4_attends_over_the_keys_its_indexer_selected() {
         let mixed = selected_engine.buffer(src).to_vec();
         let mut qk = vec![0f32; (heads + 1) * head_dim];
         projection.apply(&mixed, &mut qk);
-        let mut queries: Vec<Vec<f32>> = qk[..heads * head_dim]
+        let queries: Vec<Vec<f32>> = qk[..heads * head_dim]
             .chunks_exact(head_dim)
             .map(|h| {
                 let mut v = rms(h, &q_norm);

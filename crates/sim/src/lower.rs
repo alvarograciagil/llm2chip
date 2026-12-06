@@ -2,7 +2,7 @@
 //! The same code drives the gates (through microcode) and the exact virtual machine.
 
 use crate::weights::{CellRow, Weights};
-use compiler::{Inst, Op, Program, RopeScaling};
+use compiler::{GateFn, Inst, Op, Program, RopeScaling};
 use netlist::block::{FN_ASINH, FN_GELU, FN_GELU_TANH, FN_SIN, FN_TANH};
 
 /// Radians to the input of the sine's table, which holds one period over 16.
@@ -2880,7 +2880,7 @@ impl Layout {
                 ops.gather_heads_at(&parts, self.reg(*dst), h0 as u32 * vd);
                 ops.heads_across_chips(false);
             }
-            Op::RmsGated { src, z, weight, block, dst } => {
+            Op::RmsGated { src, z, weight, block, gate, dst } => {
                 let count = program.buffers[*src] / block;
                 let w = self.small[&format!("{weight}.weight")];
                 let by_head = self.delta_outputs.contains(src);
@@ -2916,10 +2916,15 @@ impl Layout {
                         ops.copy_part(z, b * d, t[45], 0.into(), d.into());
                         ops.normalize(t[45], d.into());
                         // SiLU's small values would be lost next to its peak, so z and its
-                        // sigmoid are applied one after the other.
+                        // sigmoid are applied one after the other; the sigmoid gate takes
+                        // the normalized vector straight to its sigmoid.
                         ops.function(FN_SIGMOID, t[45], t[46], d.into());
-                        ops.multiply(t[44], t[45], t[38], d.into());
-                        ops.multiply(t[38], t[46], first_part + offset, d.into());
+                        if matches!(gate, GateFn::Silu) {
+                            ops.multiply(t[44], t[45], t[38], d.into());
+                            ops.multiply(t[38], t[46], first_part + offset, d.into());
+                        } else {
+                            ops.multiply(t[44], t[46], first_part + offset, d.into());
+                        }
                         ops.align_heads(first_part + offset, d);
                     });
                 });

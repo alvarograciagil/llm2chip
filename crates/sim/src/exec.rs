@@ -1,7 +1,7 @@
 //! The microprogram interpreter. One call to `step` is one token through the chip.
 
 use crate::weights::Weights;
-use compiler::{Op, Program};
+use compiler::{GateFn, Op, Program};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use web_time::Instant;
@@ -906,16 +906,19 @@ impl Engine {
                 }
                 self.quantize(*dst);
             }
-            Op::RmsGated { src, z, weight, block, dst } => {
+            Op::RmsGated { src, z, weight, block, gate, dst } => {
                 let w = self.floats[&format!("{weight}.weight")].clone();
-                let gate = self.buffers[*z].clone();
+                let zs = self.buffers[*z].clone();
                 let f = self.functions;
+                let sigmoid = matches!(gate, GateFn::Sigmoid);
                 let (x, y) = pair(&mut self.buffers, *src, *dst);
                 for (h, (xs, ys)) in x.chunks_exact(*block).zip(y.chunks_exact_mut(*block)).enumerate() {
                     let mean = xs.iter().map(|v| v * v).sum::<f32>() / *block as f32;
                     let inv = f.inv_sqrt(mean + EPS);
                     for i in 0..*block {
-                        ys[i] = w[i] * xs[i] * inv * f.silu(gate[h * block + i]);
+                        let g = zs[h * block + i];
+                        let activated = if sigmoid { f.sigmoid(g) } else { f.silu(g) };
+                        ys[i] = w[i] * xs[i] * inv * activated;
                     }
                 }
                 self.quantize(*dst);

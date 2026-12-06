@@ -269,7 +269,8 @@ mod tests {
         assert!(designable_family("qwen4_moe"));
         // The experimental port's name builds the same graph.
         assert!(designable_family("qwen4_exp"));
-        let exp = ModelGraph::from_config_json("qwen4_exp", include_str!("../../../models/qwen4-35b-a3b.json").replacen(r#""model_type": "qwen4_moe""#, r#""model_type": "qwen4_exp""#, 1)).unwrap();
+        let exp_config = include_str!("../../../models/qwen4-35b-a3b.json").replacen(r#""model_type": "qwen4_moe""#, r#""model_type": "qwen4_exp""#, 1);
+        let exp = ModelGraph::from_config_json("qwen4_exp", &exp_config).unwrap();
         assert_eq!(exp.family, "qwen4");
         assert_eq!(exp.total_params(), m.total_params());
     }

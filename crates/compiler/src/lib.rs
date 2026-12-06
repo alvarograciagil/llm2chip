@@ -41,7 +41,10 @@ pub enum Op {
     Sigmoid { src: Buf, dst: Buf },
     Dconv { slot: usize, weight: String, src: Buf, dst: Buf },
     DeltaStep { slot: usize, mixed: Buf, a: Buf, b: Buf, a_log: String, dt_bias: String, key_dim: usize, key_heads: usize, value_dim: usize, value_heads: usize, dst: Buf },
-    RmsGated { src: Buf, z: Buf, weight: String, block: usize, dst: Buf },
+    /// A gated norm: the vector is normalized and multiplied by its weight and by an
+    /// activation of `z`. Qwen3.5's gated norm applies SiLU; Qwen4's applies whatever
+    /// its `output_gate_type` says, which is the sigmoid.
+    RmsGated { src: Buf, z: Buf, weight: String, block: usize, gate: GateFn, dst: Buf },
     Concat { a: Buf, b: Buf, dst: Buf },
     /// Copies the part of `src` starting at `from` that fits `dst`.
     Slice { src: Buf, from: usize, dst: Buf },
@@ -425,6 +428,15 @@ struct Shape {
     head_dim: usize,
     rotary: usize,
     moe: Option<MoeShape>,
+}
+
+/// The activation a gated norm applies to its gate vector.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub enum GateFn {
+    /// `x · sigmoid(x)`.
+    Silu,
+    /// `sigmoid(x)`, which Qwen4's `output_gate_type` asks for.
+    Sigmoid,
 }
 
 #[derive(Clone, Copy)]
@@ -996,7 +1008,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
                     Op::DeltaStep { slot, mixed: silu, a, b, a_log: p("linear_attn.A_log"), dt_bias: p("linear_attn.dt_bias"), key_dim, key_heads, value_dim, value_heads, dst: out },
                 );
                 let gated = e.buf(value_len);
-                e.op("Gated norm", Op::RmsGated { src: out, z, weight: p("linear_attn.norm"), block: value_dim, dst: gated });
+                e.op("Gated norm", Op::RmsGated { src: out, z, weight: p("linear_attn.norm"), block: value_dim, gate: GateFn::Silu, dst: gated });
                 e.matvec("Output projection", p("linear_attn.out_proj"), gated, hidden)
             }
             other => return Err(format!("unknown layer type: {other:?}")),
@@ -1134,6 +1146,9 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
         _ => None,
     };
     let mut qsa_slot = 0;
+    // The gated norm of the delta rule applies Qwen4's `output_gate_type`: its sigmoid,
+    // or SiLU like Qwen3.5's when the config says anything else.
+    let gate_fn = if text.get("output_gate_type").and_then(Value::as_str) == Some("sigmoid") { GateFn::Sigmoid } else { GateFn::Silu };
     let streams = hc_count * hidden;
     let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
     let x = e.buf(hidden);
@@ -1212,7 +1227,7 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
                     Op::DeltaStep { slot, mixed: silu, a, b, a_log: format!("{prefix}.linear_attn.A_log"), dt_bias: format!("{prefix}.linear_attn.dt_bias"), key_dim, key_heads, value_dim, value_heads, dst: out },
                 );
                 let gated = e.buf(value_len);
-                e.op("Gated norm", Op::RmsGated { src: out, z, weight: format!("{prefix}.linear_attn.norm"), block: value_dim, dst: gated });
+                e.op("Gated norm", Op::RmsGated { src: out, z, weight: format!("{prefix}.linear_attn.norm"), block: value_dim, gate: gate_fn, dst: gated });
                 e.matvec("Output projection", format!("{prefix}.linear_attn.out_proj"), gated, hidden)
             }
             other => return Err(format!("unknown layer type: {other:?}")),
@@ -1480,6 +1495,12 @@ mod tests {
         assert!(program.ops.iter().any(|i| matches!(i.op, Op::StreamInit { hc_count: 4, .. })));
         assert!(program.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() >= 2);
         assert!(program.ops.iter().any(|i| matches!(i.op, Op::HyperWrite { .. })));
+        // Qwen4's output gate type is the sigmoid, in the delta rule's gated norm;
+        // Qwen3.5's is always SiLU.
+        assert_eq!(program.ops.iter().filter(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Sigmoid, .. })).count(), 30);
+        let qwen = compile_qwen3_5(QWEN).unwrap();
+        assert!(qwen.ops.iter().any(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Silu, .. })));
+        assert!(!qwen.ops.iter().any(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Sigmoid, .. })));
     }
 
     #[test]
