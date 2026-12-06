@@ -41,7 +41,9 @@ const STEPS: [string, string][] = [
 
 const CHIPS = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
 const GROUPS = [2, 3, 4, 6, 8, 12, 16];
-const CONTEXTS = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
+// Up to the million tokens Qwen4's rotary was trained for, as the wizard offers; 512 K is
+// a context of its own in between.
+const CONTEXTS = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
 const PROMPTS = [32, 128, 512, 1024, 2048, 4096, 8192];
 const CLOCKS = [0.5, 1, 1.5, 2, 3, 5];
 const FACTOR_STEPS = [1, 2, 4, 8, 16];
