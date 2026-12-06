@@ -114,7 +114,7 @@ pub struct ModelGraph {
 
 /// The `model_type`s a circuit can be estimated for.
 pub fn designable_family(model_type: &str) -> bool {
-    matches!(model_type, "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "deepseek_v3" | "janus") || llama::FAMILIES.contains(&model_type)
+    matches!(model_type, "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" | "deepseek_v3" | "janus") || llama::FAMILIES.contains(&model_type)
 }
 
 /// Families estimated from their shape alone: what sets them apart is not modelled.
@@ -141,7 +141,8 @@ impl ModelGraph {
         let model_type = config.get("model_type").and_then(Value::as_str);
         match model_type {
             Some("qwen3_5") | Some("qwen3_5_text") | Some("qwen3_5_moe") | Some("qwen3_5_moe_text") => qwen3_5::build(name, &config),
-            Some("qwen4") | Some("qwen4_text") | Some("qwen4_moe") | Some("qwen4_moe_text") => qwen4::build(name, &config),
+            // `qwen4_exp` is the experimental port's name for the same architecture.
+            Some("qwen4") | Some("qwen4_text") | Some("qwen4_moe") | Some("qwen4_moe_text") | Some("qwen4_exp") | Some("qwen4_exp_text") => qwen4::build(name, &config),
             Some("deepseek_v3") => deepseek::build(name, &config),
             // Janus's language model is the Llama in its text configuration; its image
             // decoder is not part of the chip.
@@ -266,6 +267,11 @@ mod tests {
         assert!((backbone / 35.038e9 - 1.0).abs() < 0.005, "backbone {backbone}");
         assert_eq!(m.family, "qwen4");
         assert!(designable_family("qwen4_moe"));
+        // The experimental port's name builds the same graph.
+        assert!(designable_family("qwen4_exp"));
+        let exp = ModelGraph::from_config_json("qwen4_exp", include_str!("../../../models/qwen4-35b-a3b.json").replacen(r#""model_type": "qwen4_moe""#, r#""model_type": "qwen4_exp""#, 1)).unwrap();
+        assert_eq!(exp.family, "qwen4");
+        assert_eq!(exp.total_params(), m.total_params());
     }
 
     #[test]

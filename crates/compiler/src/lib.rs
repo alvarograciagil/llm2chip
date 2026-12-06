@@ -531,7 +531,7 @@ fn emit_layer_tail(e: &mut Emit, s: &Shape, prefix: &str, x: Buf, mixed: Buf) ->
 }
 
 /// The checkpoints `compile_model` can turn into a program, by `model_type`.
-pub const SIMULATED_FAMILIES: [&str; 17] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
+pub const SIMULATED_FAMILIES: [&str; 19] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
 
 /// Compiles any supported checkpoint from its `config.json`.
 pub fn compile_model(config: &str) -> Result<Program, String> {
@@ -541,7 +541,8 @@ pub fn compile_model(config: &str) -> Result<Program, String> {
     }
     match value.get("model_type").and_then(Value::as_str) {
         Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text") => compile_qwen3_5(config),
-        Some("qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text") => compile_qwen4(config),
+        // `qwen4_exp` is the experimental port's name for the same architecture.
+        Some("qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text") => compile_qwen4(config),
         Some("llama" | "mistral" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "gemma3_text") => compile_llama(&value),
         Some("deepseek_v3") => compile_deepseek(&value),
         // Janus writes text and images with the Llama in its text configuration, and draws
@@ -1548,6 +1549,18 @@ mod tests {
         // budget, so the full attention is exact there.
         let draft = program.draft.as_ref().unwrap();
         assert!(draft.ops.iter().all(|i| !matches!(i.op, Op::QsaIndex { .. })));
+    }
+
+    #[test]
+    fn the_experimental_port_name_compiles_as_qwen4() {
+        // The experimental port declares its architecture `qwen4_exp`: the same program.
+        let config = include_str!("../../../models/qwen4-35b-a3b.json")
+            .replacen(r#""model_type": "qwen4_moe""#, r#""model_type": "qwen4_exp""#, 1)
+            .replacen(r#""model_type": "qwen4_moe_text""#, r#""model_type": "qwen4_exp_text""#, 1);
+        let program = compile_model(&config).unwrap();
+        assert_eq!(program.family, "qwen4");
+        assert!(program.draft.is_some());
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::Ple { .. })));
     }
 }
 
