@@ -67,6 +67,15 @@ fn qwen4_tiny_config() -> String {
     .to_string()
 }
 
+/// The tiny Qwen4 with its n-gram embedding at layer 0 (`ple_layer_ids` is one-indexed):
+/// two heads of 8, a table of two shards of 12 rows, an eos of 15.
+fn qwen4_ple_config() -> String {
+    qwen4_tiny_config().replace(
+        r#""mtp_num_hidden_layers":0"#,
+        r#""mtp_num_hidden_layers":0,"ngram_size":3,"heads_per_ngram":1,"ple_layer_ids":[1],"ple_embed_dim":16,"ple_conv_kernel_size":4,"eos_token_id":15"#,
+    )
+}
+
 fn make_qwen4_checkpoint(dir: &Path) {
     std::fs::create_dir_all(dir).unwrap();
     let mut rng = Rng(0x0FEE_CBA9_8765_4321);
@@ -148,6 +157,23 @@ fn make_qwen4_checkpoint(dir: &Path) {
     w.floats("mtp.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
     w.matrix("mtp.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
     w.matrix("mtp.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
+    // The n-gram embedding of layer 0, only compiled when the config asks for it: the
+    // hash metadata as the checkpoint stores it, a table in two shards of twelve rows,
+    // and the projections, norms and convolution of the PLE layer.
+    let ints = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let q = "model.layers.0.ple";
+    w.tensor(&format!("{q}.ple_embedding.layer_multipliers"), "I64", &[3], ints(&[5, 7, 11]));
+    w.tensor(&format!("{q}.ple_embedding.ngram_heads_offsets"), "I64", &[2], ints(&[0, 13]));
+    w.tensor(&format!("{q}.ple_embedding.ngram_heads_vocab_sizes"), "I64", &[2], ints(&[13, 11]));
+    w.floats(&format!("{q}.ple_embedding.ngram_embedding.weight_scale"), &[1.0]);
+    w.matrix(&format!("{q}.ple_embedding.ngram_embedding.shards.0"), 12, 8, &mut rng);
+    w.matrix(&format!("{q}.ple_embedding.ngram_embedding.shards.1"), 12, 8, &mut rng);
+    w.matrix(&format!("{q}.key_proj"), 16, 16, &mut rng);
+    w.matrix(&format!("{q}.value_proj"), 8, 16, &mut rng);
+    w.floats(&format!("{q}.norm_key.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.norm_query.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.norm_conv.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.conv1d.weight"), &[0.1; 64]);
     w.write(&dir.join("model.safetensors"));
 }
 
@@ -221,6 +247,149 @@ fn qwen4_draft_head_runs_on_the_gates() {
     for index in 0..program.vocab as u32 {
         let (mantissa, _) = read_block_value(&mut sim, c, layout.register_of(draft.logits), index);
         assert_eq!(mantissa, vm.mantissa(vm.register_of(draft.logits), index), "elemento {index}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Qwen4's n-gram embedding on the engine: the token history hashed into rows across the
+/// shards, the values gated per stream and convolved — the branch's buffer must be the
+/// one computed here from the checkpoint, step by step.
+#[test]
+fn qwen4_reads_its_n_gram_table_on_the_engine() {
+    use compiler::Op;
+    let config = qwen4_ple_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-ple-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let index = program
+        .ops
+        .iter()
+        .position(|i| matches!(i.op, Op::Ple { .. }))
+        .expect("the config asks for a PLE layer");
+    let ple = &program.ops[index];
+    let Op::Ple { prefix, dst, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, eos, .. } = &ple.op else { unreachable!() };
+    let (prefix, dst, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, eos) = (prefix.clone(), *dst, *ngram_size, *heads, *embed_dim, *hidden, *hc_count, *kernel, *dilation, *eos);
+
+    let weights = Weights::open(&dir).unwrap();
+    let multipliers = weights.ints(&format!("{prefix}.ple_embedding.layer_multipliers")).unwrap();
+    let offsets = weights.ints(&format!("{prefix}.ple_embedding.ngram_heads_offsets")).unwrap();
+    let sizes = weights.ints(&format!("{prefix}.ple_embedding.ngram_heads_vocab_sizes")).unwrap();
+    let scale = weights.floats(&format!("{prefix}.ple_embedding.ngram_embedding.weight_scale")).unwrap()[0];
+    // The first row of each shard in the joined table.
+    let mut shard_offsets = vec![0usize];
+    for k in 0.. {
+        match weights.shape(&format!("{prefix}.ple_embedding.ngram_embedding.shards.{k}.weight")) {
+            Some(shape) => shard_offsets.push(shard_offsets[k] + shape[0]),
+            None => break,
+        }
+    }
+    let embed = weights.matrix("model.embed_tokens").unwrap();
+    let key_proj = weights.matrix(&format!("{prefix}.key_proj")).unwrap();
+    let value_proj = weights.matrix(&format!("{prefix}.value_proj")).unwrap();
+    let norm_key = weights.floats(&format!("{prefix}.norm_key.weight")).unwrap();
+    let norm_query = weights.floats(&format!("{prefix}.norm_query.weight")).unwrap();
+    let norm_conv = weights.floats(&format!("{prefix}.norm_conv.weight")).unwrap();
+    let conv_w = weights.floats(&format!("{prefix}.conv1d.weight")).unwrap();
+
+    let group_norm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+        let mut out = vec![0f32; x.len()];
+        for (g, chunk) in x.chunks_exact(hidden).enumerate() {
+            let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+            let inv = 1.0 / (mean + 1e-6).sqrt();
+            for (j, (o, &c)) in out[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                *o = c * inv * (1.0 + w[g * hidden + j]);
+            }
+        }
+        out
+    };
+
+    let mut engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let tokens = [3u32, 7, 5];
+    let mut history = vec![eos as i64; ngram_size - 1];
+    let channels = hc_count * hidden;
+    let state_rows = (kernel - 1) * dilation;
+    let mut conv_state = vec![0f32; state_rows * channels];
+    for (step, &token) in tokens.iter().enumerate() {
+        // The streams at this layer: the embedding tiled, as StreamInit leaves them.
+        let row = embed.row(token as usize, hidden).unwrap();
+        let streams: Vec<f32> = (0..hc_count).flat_map(|_| row.clone()).collect();
+
+        // The shifted views of the history and the hashed rows, head by head.
+        let mut full = history.clone();
+        full.push(token as i64);
+        let mut shifted = vec![vec![eos as i64; full.len()]; ngram_size];
+        for s in 0..ngram_size {
+            let mut segment_start = 0i64;
+            for (p, &t) in full.iter().enumerate() {
+                let source = p as i64 - s as i64;
+                if source >= 0 && p as i64 - segment_start >= s as i64 {
+                    shifted[s][p] = full[source as usize];
+                }
+                if t == eos as i64 {
+                    segment_start = p as i64 + 1;
+                }
+            }
+        }
+        let dim = embed_dim / heads;
+        let per_ngram = heads / (ngram_size - 1);
+        let last = full.len() - 1;
+        let mut emb = vec![0f32; embed_dim];
+        for ngram in 2..=ngram_size {
+            let mut mixed = shifted[0][last] * multipliers[0];
+            for p in 1..ngram {
+                mixed ^= shifted[p][last] * multipliers[p];
+            }
+            for j in 0..per_ngram {
+                let h = (ngram - 2) * per_ngram + j;
+                let r = mixed % sizes[h] + offsets[h];
+                let shard = shard_offsets.partition_point(|&start| start <= r as usize) - 1;
+                let m = weights.matrix(&format!("{prefix}.ple_embedding.ngram_embedding.shards.{shard}")).unwrap();
+                let values = m.row(r as usize - shard_offsets[shard], dim).unwrap();
+                emb[h * dim..(h + 1) * dim].copy_from_slice(&values.iter().map(|v| v * scale).collect::<Vec<_>>());
+            }
+        }
+
+        // The keys and the queries, the per-stream gate, the convolution, the branch.
+        let mut keys = vec![0f32; channels];
+        key_proj.apply(&emb, &mut keys);
+        let keys = group_norm(&keys, &norm_key);
+        let queries = group_norm(&streams, &norm_query);
+        let mut values = vec![0f32; hidden];
+        value_proj.apply(&emb, &mut values);
+        let mut gated = vec![0f32; channels];
+        for s in 0..hc_count {
+            let dot: f32 = keys[s * hidden..(s + 1) * hidden].iter().zip(&queries[s * hidden..(s + 1) * hidden]).map(|(a, b)| a * b).sum();
+            let g = dot / (hidden as f32).sqrt();
+            let g = g.signum() * g.abs().max(1e-6).sqrt();
+            let sigmoid = 1.0 / (1.0 + (-g).exp());
+            for j in 0..hidden {
+                gated[s * hidden + j] = sigmoid * values[j];
+            }
+        }
+        let normed = group_norm(&gated, &norm_conv);
+        let mut conv_out = vec![0f32; channels];
+        for c in 0..channels {
+            let mut acc = 0f32;
+            for i in 0..kernel {
+                let r = i * dilation;
+                let v = if r < state_rows { conv_state[r * channels + c] } else { normed[r - state_rows] };
+                acc += v * conv_w[c * kernel + i];
+            }
+            conv_out[c] = acc * (1.0 / (1.0 + (-acc).exp()));
+        }
+        conv_state.copy_within(channels.., 0);
+        conv_state[(state_rows - 1) * channels..].copy_from_slice(&normed);
+        let expected: Vec<f32> = gated.iter().zip(&conv_out).map(|(a, b)| a + b).collect();
+
+        let (logits, _) = engine.step(token, true).unwrap();
+        assert!(logits.is_some(), "the engine produced no logits for Qwen4");
+        assert_eq!(engine.buffer(dst).len(), expected.len());
+        assert!(expected.iter().any(|v| v.abs() > 1e-3), "the branch is all zeros at step {step}, the check would be vacuous");
+        for (i, (got, want)) in engine.buffer(dst).iter().zip(&expected).enumerate() {
+            assert!((got - want).abs() <= 1e-5 * want.abs().max(1.0), "elemento {i} del paso {step}: {got} contra {want}");
+        }
+        history.push(token as i64);
+        history.drain(..history.len() - (ngram_size - 1));
     }
     std::fs::remove_dir_all(&dir).ok();
 }

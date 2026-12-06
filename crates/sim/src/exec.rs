@@ -113,6 +113,22 @@ struct Kv {
     width: usize,
 }
 
+/// One PLE layer's state: the hash metadata of its n-gram table, the shards' row counts,
+/// the token history the rows are hashed from, and the dilated convolution's state.
+struct PleState {
+    multipliers: Vec<i64>,
+    offsets: Vec<i64>,
+    sizes: Vec<i64>,
+    scale: f32,
+    /// The base name of each shard, and the first row of each in the joined table.
+    shard_names: Vec<String>,
+    shard_offsets: Vec<usize>,
+    /// The token that ends a segment in the history, filling the shifts before it.
+    eos: i64,
+    history: Vec<i64>,
+    conv: Vec<f32>,
+}
+
 pub struct Engine {
     program: Program,
     weights: Weights,
@@ -121,6 +137,8 @@ pub struct Engine {
     kv: Vec<Kv>,
     delta: Vec<Vec<f32>>,
     conv: Vec<Vec<f32>>,
+    /// One entry per PLE layer, in the order its slot numbers them.
+    ple: Vec<PleState>,
     position: u64,
     numeric: Numeric,
     inverse_freq: [Vec<f32>; 2],
@@ -177,6 +195,12 @@ impl Engine {
                 Op::DeltaStep { a_log, dt_bias, .. } => vec![a_log.clone(), dt_bias.clone()],
                 Op::AddWeight { weight, .. } | Op::MulWeight { weight, .. } => vec![weight.clone()],
                 Op::HyperMix { norm, .. } => vec![format!("{norm}.weight")],
+                Op::Ple { prefix, .. } => vec![
+                    format!("{prefix}.norm_key.weight"),
+                    format!("{prefix}.norm_query.weight"),
+                    format!("{prefix}.norm_conv.weight"),
+                    format!("{prefix}.conv1d.weight"),
+                ],
                 _ => vec![],
             };
             for name in names {
@@ -186,6 +210,43 @@ impl Engine {
                     values.iter_mut().for_each(|v| *v -= 1.0);
                 }
                 floats.insert(name.clone(), values);
+            }
+        }
+        let mut ple = Vec::new();
+        for inst in program.ops.iter().chain(program.draft.iter().flat_map(|d| d.ops.iter())) {
+            if let Op::Ple { prefix, slot, ngram_size, heads, hidden, hc_count, kernel, dilation, eos, .. } = &inst.op {
+                if *slot != ple.len() {
+                    return Err(format!("the n-gram embedding slots are out of order: {slot} after {}", ple.len()));
+                }
+                let meta = format!("{prefix}.ple_embedding");
+                let multipliers = weights.ints(&format!("{meta}.layer_multipliers"))?;
+                let offsets = weights.ints(&format!("{meta}.ngram_heads_offsets"))?;
+                let sizes = weights.ints(&format!("{meta}.ngram_heads_vocab_sizes"))?;
+                if multipliers.len() != *ngram_size || offsets.len() != *heads || sizes.len() != *heads {
+                    return Err(format!("{prefix}: the n-gram hash metadata does not match the config"));
+                }
+                // The shards under one base name: the padded split, or one table per head.
+                let mut shard_names = Vec::new();
+                for base in [format!("{meta}.ngram_embedding.shards."), format!("{meta}.ngram_embedding.")] {
+                    for k in 0.. {
+                        if weights.shape(&format!("{base}{k}.weight")).is_none() {
+                            break;
+                        }
+                        shard_names.push(format!("{base}{k}"));
+                    }
+                    if !shard_names.is_empty() {
+                        break;
+                    }
+                }
+                if shard_names.is_empty() {
+                    return Err(format!("{prefix}: the n-gram embedding has no table shards"));
+                }
+                let shard_rows: Vec<usize> = shard_names.iter().map(|name| weights.shape(&format!("{name}.weight")).map(|s| s[0]).unwrap_or(0)).collect();
+                let mut shard_offsets = vec![0usize];
+                shard_offsets.extend(shard_rows.iter().scan(0usize, |total, rows| { *total += rows; Some(*total) }));
+                let scale = weights.floats(&format!("{meta}.ngram_embedding.weight_scale"))?.first().copied().unwrap_or(1.0);
+                let conv = vec![0f32; (*kernel - 1) * *dilation * *hc_count * *hidden];
+                ple.push(PleState { multipliers, offsets, sizes, scale, shard_names, shard_offsets, eos: *eos as i64, history: vec![*eos as i64; *ngram_size - 1], conv });
             }
         }
         let buffers = program.buffers.iter().map(|len| vec![0f32; *len]).collect();
@@ -207,7 +268,7 @@ impl Engine {
             (0..rotary / 2).map(|i| 1.0 / program.local_rope_theta.unwrap_or(program.rope_theta).powf((2 * i) as f32 / rotary as f32)).collect(),
         ];
         let table_bits = if let Numeric::Block { table_bits, .. } = numeric { table_bits } else { None };
-        Ok(Self { program, weights, floats, buffers, kv, delta, conv, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
+        Ok(Self { program, weights, floats, buffers, kv, delta, conv, ple, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
     }
 
     /// Everything the recurrent layers remember, one slice per layer.
@@ -232,6 +293,10 @@ impl Engine {
         }
         for c in &mut self.conv {
             c.fill(0.0);
+        }
+        for p in &mut self.ple {
+            p.history.fill(p.eos);
+            p.conv.fill(0.0);
         }
     }
 
@@ -827,7 +892,136 @@ impl Engine {
                 }
                 self.quantize(*dst);
             }
+            Op::Ple { .. } => {
+                self.run_ple(op, token)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Qwen4's per-layer n-gram embedding: hash the token history into one row per head
+    /// of the sharded table, project the joined rows into keys and values, gate the values
+    /// per residual stream, convolve them with a dilated depthwise convolution, and hand
+    /// back the gated values plus the convolution's output.
+    fn run_ple(&mut self, op: &Op, token: u32) -> Result<(), String> {
+        let Op::Ple { prefix, src, dst, slot, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, .. } = op else { unreachable!() };
+        let (src, dst, slot) = (*src, *dst, *slot);
+        let (ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation) = (*ngram_size, *heads, *embed_dim, *hidden, *hc_count, *kernel, *dilation);
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+
+        // The token history with the current token, and its shifted views: a shift fills
+        // with the end-of-sequence token before the segment the token belongs to — the
+        // segment starts after the last end-of-sequence token strictly before it.
+        let mut history = self.ple[slot].history.clone();
+        let eos = self.ple[slot].eos;
+        history.push(token as i64);
+        let mut shifted = vec![vec![eos; history.len()]; ngram_size];
+        for s in 0..ngram_size {
+            let mut segment_start = 0i64;
+            for (p, &t) in history.iter().enumerate() {
+                let source = p as i64 - s as i64;
+                if source >= 0 && p as i64 - segment_start >= s as i64 {
+                    shifted[s][p] = history[source as usize];
+                }
+                if t == eos {
+                    segment_start = p as i64 + 1;
+                }
+            }
+        }
+
+        // One row per head: the hash of the last `ngram` tokens, within the head's slice
+        // of the joined table, read from the shard that holds it.
+        let dim = embed_dim / heads;
+        let mut emb = vec![0f32; embed_dim];
+        let per_ngram = heads / (ngram_size - 1);
+        let last = history.len() - 1;
+        {
+            let state = &self.ple[slot];
+            for ngram in 2..=ngram_size {
+                let start = (ngram - 2) * per_ngram;
+                let mut mixed = shifted[0][last] * state.multipliers[0];
+                for p in 1..ngram {
+                    mixed ^= shifted[p][last] * state.multipliers[p];
+                }
+                for j in 0..per_ngram {
+                    let h = start + j;
+                    let row = mixed % state.sizes[h] + state.offsets[h];
+                    let shard = state.shard_offsets.partition_point(|&start| start <= row as usize) - 1;
+                    let m = self.weights.matrix(&state.shard_names[shard])?;
+                    let values = m.row(row as usize - state.shard_offsets[shard], dim)?;
+                    emb[h * dim..(h + 1) * dim].copy_from_slice(&values.iter().map(|v| v * state.scale).collect::<Vec<_>>());
+                }
+            }
+        }
+
+        // The grouped norm the keys and the streams take, with the weights centred at one.
+        let normed = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let mut out = vec![0f32; x.len()];
+            for (g, chunk) in x.chunks_exact(hidden).enumerate() {
+                let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+                let inv = f.inv_sqrt(mean + eps);
+                for (j, (o, &c)) in out[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                    *o = c * inv * (1.0 + w[g * hidden + j]);
+                }
+            }
+            out
+        };
+        let keys = {
+            let m = self.weights.matrix(&format!("{prefix}.key_proj"))?;
+            let mut v = vec![0f32; hc_count * hidden];
+            m.apply(&emb, &mut v);
+            v
+        };
+        let keys = normed(&keys, &self.floats[&format!("{prefix}.norm_key.weight")]);
+        let queries = {
+            let streams = self.buffers[src].clone();
+            normed(&streams, &self.floats[&format!("{prefix}.norm_query.weight")])
+        };
+        let values = {
+            let m = self.weights.matrix(&format!("{prefix}.value_proj"))?;
+            let mut v = vec![0f32; hidden];
+            m.apply(&emb, &mut v);
+            v
+        };
+
+        // Each stream gates the values with a signed root of its keys' dot with the
+        // residual stream it reads.
+        let mut gated = vec![0f32; hc_count * hidden];
+        for s in 0..hc_count {
+            let dot: f32 = keys[s * hidden..(s + 1) * hidden].iter().zip(&queries[s * hidden..(s + 1) * hidden]).map(|(a, b)| a * b).sum();
+            let g = dot / (hidden as f32).sqrt();
+            let g = g.signum() * g.abs().max(1e-6).sqrt();
+            let sigmoid = f.sigmoid(g);
+            for j in 0..hidden {
+                gated[s * hidden + j] = sigmoid * values[j];
+            }
+        }
+        let normed = normed(&gated, &self.floats[&format!("{prefix}.norm_conv.weight")]);
+
+        // The dilated depthwise convolution over the state and this token's values, and
+        // the state that carries the next token's.
+        let channels = hc_count * hidden;
+        let state_rows = (kernel - 1) * dilation;
+        let w = &self.floats[&format!("{prefix}.conv1d.weight")];
+        let mut out = vec![0f32; channels];
+        let state = &mut self.ple[slot];
+        for c in 0..channels {
+            let mut acc = 0f32;
+            for i in 0..kernel {
+                let row = i * dilation;
+                let v = if row < state_rows { state.conv[row * channels + c] } else { normed[row - state_rows] };
+                acc += v * w[c * kernel + i];
+            }
+            out[c] = f.silu(acc);
+        }
+        state.conv.copy_within(channels.., 0);
+        state.conv[(state_rows - 1) * channels..].copy_from_slice(&normed);
+        state.history = history[history.len() - (ngram_size - 1)..].to_vec();
+
+        let added: Vec<f32> = gated.iter().zip(&out).map(|(a, b)| a + b).collect();
+        self.buffers[dst].copy_from_slice(&added);
+        self.quantize(dst);
         Ok(())
     }
 

@@ -368,6 +368,7 @@ fn buffers_read(op: &Op) -> Vec<usize> {
         Op::HyperWrite { streams, branch, gains, .. } => vec![*streams, *branch, *gains],
         Op::StreamMatvec { src, .. } => vec![*src],
         Op::StreamBroadcastAdd { embed, streams, .. } => vec![*embed, *streams],
+        Op::Ple { src, .. } => vec![*src],
     }
 }
 
@@ -2380,6 +2381,12 @@ impl Layout {
                     ops.add(ea, sa, sum, hidden.into());
                     ops.copy_part(sum, zero, self.reg(*dst), s * hidden, hidden.into());
                 });
+            }
+            Op::Ple { .. } => {
+                // The n-gram rows depend on the token history through a 64-bit hash: the
+                // table is read row by row from memory the die does not carry, which is
+                // the engine's job, not the gates'.
+                return Err("the n-gram embedding reads a sharded table the gates do not carry".into());
             }
             Op::EmbRead { dst, .. } if self.from_image.get() => {
                 let output = program.rows().ok_or("this model does not read images")?.output;

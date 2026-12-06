@@ -83,6 +83,25 @@ pub enum Op {
     /// Adds a vector of length `hidden` to every stream block of `streams`: the MTP head's
     /// embedding projection, broadcast over the residual streams it joins.
     StreamBroadcastAdd { embed: Buf, streams: Buf, hidden: usize, dst: Buf },
+    /// Qwen4's per-layer n-gram embedding: the last `ngram_size` tokens are hashed into
+    /// one row per head of a sharded table, the joined rows become keys and values, the
+    /// values are gated per residual stream, and a dilated depthwise convolution of them
+    /// is added to the streams. `slot` picks the engine's state for the token history and
+    /// the convolution.
+    Ple {
+        prefix: String,
+        src: Buf,
+        dst: Buf,
+        slot: usize,
+        ngram_size: usize,
+        heads: usize,
+        embed_dim: usize,
+        hidden: usize,
+        hc_count: usize,
+        kernel: usize,
+        dilation: usize,
+        eos: u32,
+    },
 }
 
 impl Op {
@@ -111,6 +130,7 @@ impl Op {
             Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
             Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
             Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
+            Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
         }
     }
 }
@@ -392,6 +412,16 @@ struct MoeShape {
     top_k: usize,
     intermediate: usize,
     shared_intermediate: usize,
+}
+
+/// Qwen4's per-layer n-gram embedding, as the config gives it.
+#[derive(Clone, Copy)]
+struct PleShape {
+    ngram_size: usize,
+    heads: usize,
+    embed_dim: usize,
+    kernel: usize,
+    eos: Option<u64>,
 }
 
 fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf) -> Buf {
@@ -959,12 +989,13 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
 /// mixture of them and writes its output back, and a final mixer combines the streams for
 /// the head. There is no norm after the streams.
 ///
-/// Two Qwen4 pieces are not compiled yet, so this is exact only while they do not bind:
+/// One Qwen4 piece is not compiled yet, so this is exact only while it does not bind:
 /// the Qwen Sparse Attention indexer is not selected over (full-attention layers attend
-/// over every cached key, which is exact while `indexer_budget` covers the context), and
-/// the per-layer n-gram embedding is left out. The MTP draft head is compiled: it fuses
-/// the next token's embedding with the residual streams, runs one attention layer inside
-/// the streams, and shares the vocabulary head.
+/// over every cached key, which is exact while `indexer_budget` covers the context). The
+/// per-layer n-gram embedding is compiled: it hashes the token history into rows of its
+/// sharded table and adds a gated, convolved branch to the streams. The MTP draft head is
+/// compiled too: it fuses the next token's embedding with the residual streams, runs one
+/// attention layer inside the streams, and shares the vocabulary head.
 pub fn compile_qwen4(config: &str) -> Result<Program, String> {
     let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
     let text = config.get("text_config").unwrap_or(&config);
@@ -1007,6 +1038,33 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
         moe,
     };
 
+    // The per-layer n-gram embedding: `ple_layer_ids` are one-indexed, as in the config.
+    let ple_ids: Vec<u64> = text
+        .get("ple_layer_ids")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let ple = if ple_ids.is_empty() {
+        None
+    } else {
+        let ngram_size = dim(text, "ngram_size")?;
+        let shape = PleShape {
+            ngram_size,
+            heads: (ngram_size - 1) * dim(text, "heads_per_ngram")?,
+            embed_dim: dim(text, "ple_embed_dim")?,
+            kernel: dim(text, "ple_conv_kernel_size")?,
+            eos: match text.get("eos_token_id") {
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::Array(list)) => list.first().and_then(Value::as_u64),
+                _ => None,
+            },
+        };
+        if shape.eos.is_none() {
+            return Err("“eos_token_id” is missing from the config, which the n-gram embedding needs".into());
+        }
+        Some(shape)
+    };
+    let mut ple_slot = 0;
     let streams = hc_count * hidden;
     let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
     let x = e.buf(hidden);
@@ -1018,6 +1076,29 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
         e.layer = Some(i as u32);
         let prefix = format!("model.layers.{i}");
         let hc = |n: &str| format!("{prefix}.{n}_hyper_connection");
+        // The n-gram embedding reads the streams whole and adds to them, before the
+        // attention's hyper-connection reads the result.
+        if let (Some(p), true) = (&ple, ple_ids.contains(&((i + 1) as u64))) {
+            let branch = e.buf(streams);
+            e.op("N-gram embedding", Op::Ple {
+                prefix: format!("{prefix}.ple"),
+                src: s,
+                dst: branch,
+                slot: ple_slot,
+                ngram_size: p.ngram_size,
+                heads: p.heads,
+                embed_dim: p.embed_dim,
+                hidden,
+                hc_count,
+                kernel: p.kernel,
+                dilation: p.ngram_size,
+                eos: p.eos.unwrap_or(0) as u32,
+            });
+            ple_slot += 1;
+            let added = e.buf(streams);
+            e.op("Add the n-gram branch", Op::Add { a: s, b: branch, dst: added });
+            s = added;
+        }
         let mixed = e.buf(hidden);
         let gains = e.buf(hc_count);
         e.op("Attention hyper-connection", Op::HyperMix {
@@ -1301,6 +1382,7 @@ mod tests {
                 Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
                 Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
                 Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
+                Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
             };
             for r in reads {
                 assert!(written[r], "{} reads a buffer never written", inst.name);
@@ -1337,6 +1419,29 @@ mod tests {
         // One attention layer inside the streams, then the mixer, then the shared head.
         assert!(draft.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() == 3);
         assert!(draft.ops.iter().any(|i| matches!(&i.op, Op::Matvec { matrix, .. } if matrix == "lm_head")));
+    }
+
+    #[test]
+    fn qwen4_compiles_its_n_gram_embedding_at_the_layer_the_config_picks() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        // ple_layer_ids is [2], one-indexed: the embedding sits at layer 1, reads the
+        // streams and adds to them before the attention's hyper-connection.
+        let index = program
+            .ops
+            .iter()
+            .position(|i| matches!(i.op, Op::Ple { .. }))
+            .expect("the checkpoint carries a PLE layer");
+        let ple = &program.ops[index];
+        assert_eq!(ple.layer, Some(1));
+        match &ple.op {
+            Op::Ple { prefix, heads, embed_dim, ngram_size, dilation, slot, eos, .. } => {
+                assert_eq!(prefix, "model.layers.1.ple");
+                assert_eq!((*heads, *embed_dim, *ngram_size, *dilation, *slot, *eos), (16, 2048, 3, 3, 0, 248044));
+            }
+            other => panic!("expected a PLE operation, got {other:?}"),
+        }
+        // Its branch is added to the streams right after it.
+        assert!(matches!(program.ops[index + 1].op, Op::Add { .. }), "{}", program.ops[index + 1].name);
     }
 }
 

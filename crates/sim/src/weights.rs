@@ -231,6 +231,18 @@ impl Weights {
         Ok((&self.files[t.file][t.start..t.end], t))
     }
 
+    /// A small integer tensor such as Qwen4's n-gram hash metadata, as `i64`. The
+    /// multipliers run to 2⁶³/vocab, past what an `f32` holds exactly.
+    pub fn ints(&self, name: &str) -> Result<Vec<i64>, String> {
+        let (bytes, t) = self.bytes(name)?;
+        match t.dtype.as_str() {
+            "I64" => Ok(bytes.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect()),
+            "I32" => Ok(bytes.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c) as i64).collect()),
+            "U32" => Ok(bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c) as i64).collect()),
+            other => Err(format!("{name}: type {other} is not an integer type")),
+        }
+    }
+
     /// A small float tensor such as a norm weight, converted to `f32`.
     pub fn floats(&self, name: &str) -> Result<Vec<f32>, String> {
         let (bytes, t) = self.bytes(name)?;
