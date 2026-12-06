@@ -132,6 +132,35 @@ fn qwen4_runs_on_the_engine() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The same Qwen4 run on the gates: the exact engine, with its weights in registers,
+/// computes the program in integer arithmetic, and every buffer it keeps must match the
+/// circuit bit for bit. This is what checks the gated-residual lowering.
+#[test]
+fn qwen4_runs_on_the_gates_and_matches_the_exact_engine() {
+    let config = qwen4_tiny_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-gates-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let tokens = [3u32, 7];
+    let c = DieConfig { reg_bits: 10, index_bits: 9, ..die_config() };
+    let GateRun { mut sim, layout, .. } = gates_after(&program, &dir, c, &tokens);
+    let mut vm = ExactEngine::new(compiler::compile_qwen4(&config).unwrap(), Weights::open(&dir).unwrap(), c.cell.activation_bits).unwrap().with_weights_in_registers();
+    for (position, token) in tokens.iter().enumerate() {
+        vm.step(*token, position + 1 == tokens.len()).unwrap();
+    }
+    let mut checked = 0;
+    for (buffer, length) in program.buffers.iter().enumerate().filter(|(b, _)| !layout.is_spread(*b) && !layout.is_overwritten(*b)) {
+        let (gates, fast) = (layout.register_of(buffer), vm.register_of(buffer));
+        for index in 0..*length as u32 {
+            let (mantissa, _) = read_block_value(&mut sim, c, gates, index);
+            assert_eq!(mantissa, vm.mantissa(fast, index), "buffer {buffer}, element {index}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no buffers were compared");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The longest context the die of these tests is built for.
 const CHIP_TOKENS: usize = 8;
 
