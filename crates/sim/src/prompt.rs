@@ -82,7 +82,10 @@ impl PromptStyle {
     /// gives by name (tokenizer_config.json, chat_template.jinja, generation_config.json and
     /// config.json; any may be missing) and its tokenizer's ids.
     pub fn read(family: &str, read: impl Fn(&str) -> Option<String>, token_id: impl Fn(&str) -> Option<u32>) -> Self {
-        if family == "qwen3_5" {
+        // Qwen3.5 and Qwen4 share the ChatML framing with its reasoning blocks — and the
+        // stop ids below are Qwen4's own — so both are framed here rather than by their
+        // template files.
+        if family == "qwen3_5" || family.starts_with("qwen4") {
             return Self { template: None, bos: String::new(), eos: String::new(), chatml_thinking: true, janus: false, stop: QWEN_STOP.to_vec(), think: think_tokens(&token_id) };
         }
         let settings = read_json(read("tokenizer_config.json"));
@@ -230,6 +233,29 @@ mod tests {
         let qwen = PromptStyle { template: None, bos: String::new(), eos: String::new(), chatml_thinking: true, janus: false, stop: vec![], think: None };
         assert_eq!(qwen.render_with_image("", "What is it?", false).unwrap(), "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is it?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
         assert!(style(None, vec![2]).render_with_image("", "hola", false).is_err());
+    }
+
+    #[test]
+    fn qwen4_is_framed_as_chatml_with_reasoning_like_qwen3_5() {
+        // Qwen4's own ids: the stop pair, and the reasoning tokens a resolver finds.
+        // Written with escapes: the reasoning tokens as Qwen4's vocab holds them.
+        let ids = |token: &str| match token {
+            "\x3cthink\x3e" => Some(248_068),
+            "\x3c/think\x3e" => Some(248_069),
+            _ => None,
+        };
+        let read = |name: &str| (name == "chat_template.jinja").then(|| "<|im_start|>user".to_string());
+        for family in ["qwen4", "qwen4_exp"] {
+            let style = PromptStyle::read(family, read, ids);
+            assert!(style.chatml_thinking, "{family} is not framed as ChatML");
+            assert_eq!(style.stop, QWEN_STOP);
+            assert_eq!(style.think, Some((248_068, 248_069)));
+            // The image framing works, with the reasoning closed when not asked for.
+            assert_eq!(
+                style.render_with_image("", "What is it?", false).unwrap(),
+                "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>What is it?<|im_end|>\n<|im_start|>assistant\n\x3cthink\x3e\n\n\x3c/think\x3e\n\n"
+            );
+        }
     }
 
     /// A tokenizer for tests: a token per character, and 1 before them with the special ones.
