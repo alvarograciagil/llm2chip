@@ -994,7 +994,7 @@ pub fn compile_qwen4(config: &str) -> Result<Program, String> {
 
     let streams = hc_count * hidden;
     let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
-    let mut x = e.buf(hidden);
+    let x = e.buf(hidden);
     e.op("Read embedding", Op::EmbRead { table: "model.embed_tokens".into(), dst: x });
     let mut s = e.buf(streams);
     e.op("Tile embedding into streams", Op::StreamInit { src: x, dst: s, hc_count });

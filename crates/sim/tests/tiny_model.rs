@@ -38,6 +38,100 @@ fn make_moe_checkpoint(dir: &Path) {
     w.write(&dir.join("model.safetensors"));
 }
 
+/// A two-layer Qwen4 (one Gated DeltaNet, one full attention) with the gated residual
+/// streams, small enough to build and run in a test. No n-gram embedding or MTP head:
+/// stage one compiles neither. hidden 8, vocab 16, query 16, kv 8, conv_dim 48,
+/// value_dim 16, 4 experts of 8, hc_count 2, lowrank 4, streams 16.
+fn qwen4_tiny_config() -> String {
+    serde_json::json!({
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 8, "vocab_size": 16,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+            "linear_num_key_heads": 2, "linear_key_head_dim": 8,
+            "linear_num_value_heads": 2, "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 4, "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8, "shared_expert_intermediate_size": 8,
+            "hc_count": 2, "hc_lowrank": 8,
+            "layer_types": ["linear_attention", "full_attention"],
+            "full_attention_interval": 2, "num_hidden_layers": 2,
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": { "rope_theta": 10000.0 },
+            "max_position_embeddings": 64, "rms_norm_eps": 1e-6,
+            "mtp_num_hidden_layers": 0
+        }
+    })
+    .to_string()
+}
+
+fn make_qwen4_checkpoint(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut rng = Rng(0x0FEE_CBA9_8765_4321);
+    let mut w = Writer::default();
+    w.matrix("model.embed_tokens", 16, 8, &mut rng);
+    w.matrix("lm_head", 16, 8, &mut rng);
+    for l in 0..2 {
+        let p = |s: &str| format!("model.layers.{l}.{s}");
+        // The two gated residual connections of this layer.
+        for n in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let h = p(n);
+            w.floats(&format!("{h}.hc_norm.weight"), &[1.0; 16]);
+            w.matrix(&format!("{h}.input_mix_weight_down"), 8, 16, &mut rng);
+            w.matrix(&format!("{h}.input_mix_weight_up"), 16, 8, &mut rng);
+            w.matrix(&format!("{h}.block_inject_weight"), 2, 16, &mut rng);
+        }
+        // The mixture of experts.
+        w.matrix(&p("mlp.gate"), 4, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.gate_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.up_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.down_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.gate_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.up_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.down_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert_gate"), 1, 8, &mut rng);
+        if l == 0 {
+            // Gated DeltaNet.
+            w.matrix(&p("linear_attn.in_proj_qkv"), 48, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_z"), 16, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_a"), 2, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_b"), 2, 8, &mut rng);
+            w.floats(&format!("{}.weight", p("linear_attn.conv1d")), &[0.1; 192]);
+            w.floats(&p("linear_attn.A_log"), &[0.0; 2]);
+            w.floats(&p("linear_attn.dt_bias"), &[0.0; 2]);
+            w.floats(&format!("{}.weight", p("linear_attn.norm")), &[1.0; 16]);
+            w.matrix(&p("linear_attn.out_proj"), 8, 16, &mut rng);
+        } else {
+            // Full attention with an output gate.
+            w.matrix(&p("self_attn.q_proj"), 32, 8, &mut rng);
+            w.matrix(&p("self_attn.k_proj"), 8, 8, &mut rng);
+            w.matrix(&p("self_attn.v_proj"), 8, 8, &mut rng);
+            w.matrix(&p("self_attn.o_proj"), 8, 16, &mut rng);
+            w.floats(&format!("{}.weight", p("self_attn.q_norm")), &[1.0; 8]);
+            w.floats(&format!("{}.weight", p("self_attn.k_norm")), &[1.0; 8]);
+        }
+    }
+    // The mixer that combines the streams for the head.
+    w.floats("model.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
+    w.matrix("model.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
+    w.matrix("model.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
+    w.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn qwen4_runs_on_the_engine() {
+    let config = qwen4_tiny_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let mut engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let (logits, _) = engine.step(3, true).unwrap();
+    assert!(logits.is_some(), "the engine produced no logits for Qwen4");
+    assert_eq!(logits.unwrap().len(), 16);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The longest context the die of these tests is built for.
 const CHIP_TOKENS: usize = 8;
 
