@@ -102,8 +102,8 @@ More in the [walk through the application](docs/examples.md#the-application).
 
 | Level | Architectures | What you can do |
 |---|---|---|
-| Runs | Qwen3.5 (dense and MoE), Llama (including Llama 3 RoPE), Mistral, Qwen2, Qwen3, Gemma 1, 2 and 3, DeepSeek V3 and R1 | Design their chip and run their real weights |
-| Images | Show-o (with MAGVIT-v2), Janus-Pro, the Qwen3.5 vision encoder | Run them in the chip's arithmetic |
+| Runs | Qwen3.5 (dense and MoE), Qwen4 (MoE, with gated residual streams, sparse attention, an n-gram embedding and an MTP draft head), Llama (including Llama 3 RoPE), Mistral, Qwen2, Qwen3, Gemma 1, 2 and 3, DeepSeek V3 and R1 | Design their chip and run their real weights |
+| Images | Show-o (with MAGVIT-v2), Janus-Pro, the Qwen3.5 and Qwen4 vision encoders — Qwen4's run in the simulator, its tower being Qwen3.5's | Run them in the chip's arithmetic |
 | Voice | Moonshine and streaming Moonshine (speech to text), OuteTTS-1.0 with the DAC.speech decoder (text to speech) | Two optional parts, each off unless the project asks for it: run them in the chip's arithmetic and plan a chip that listens, speaks or both ([voice](docs/voice.md)) |
 | Approximate design | Phi-3, Granite | Estimate their chip from the shape of their layers; their activation and extra norms are not modelled |
 
@@ -153,6 +153,7 @@ The most used options:
 - **Several chips.** With one image, two identical chips on a simulated board, with delays and flipped bits on their links, generate the same text and logits as a single chip, split by layers, by rows or both.
 - **Exact arithmetic.** The exact integer machine matches the gates bit for bit in every buffer of those models; the cells and vector lanes give the same bits in gates as in the exact machine.
 - **Real models.** Real Qwen3.8-27B runs end to end with the chip's firmware. Real Qwen3-0.6B matches `mlx-lm` in floating point: 24 of 24 tokens. Every supported architecture, with tiny random weights, gives the same logits as `mlx-lm`, token by token.
+- **Qwen4.** On a tiny Qwen4, the gates match the exact machine bit for bit through the gated residual streams and the MTP draft head. The full model runs in floating point and answers as its reference port does — greedy text, speculative decoding, and the vision encoder stage by stage, down to the colour of an image. The n-gram embedding and the sparse attention's key selection run in the engine rather than in gates: their row choices depend on the token history, which the gates' fixed routines cannot make.
 - **Tokenizer.** The firmware's tokenizer is compiled from each model's `tokenizer.json` and matches the reference library on thousands of difficult texts, including the real files of Llama 3.2, Mistral 7B, Mistral Nemo and DeepSeek V3.
 - **Images.** The real Show-o runs on the die as the chip addresses it, with its weights in 8-bit cells: in one pass, 61 of 64 masked places get the same best code as floating point. MAGVIT-v2 runs in the chip's arithmetic with 49.6 dB PSNR (decoder) and 99.3 % of bits equal (encoder).
 - **Voice.** Moonshine, streaming Moonshine and OuteTTS with DAC match Transformers on their real weights, and in the chip's arithmetic a spoken question is heard and answered aloud. Toy versions of all three run in gates bit for bit, Moonshine's whole chip included: its firmware orders the die's routines through a command queue, the same bytes in the same 1.19 million cycles as the instruction level ([voice](docs/voice.md)).
@@ -178,6 +179,7 @@ This is an architecture and logic design, not a manufacturable layout: there is 
 
 - **Area, energy and speed are estimates,** partly derived from the generated circuit and partly calibrated against published chips and OpenROAD runs. The application shows where each figure comes from.
 - **Real models are not simulated gate by gate,** but with an exact machine that is verified against the gates on tiny models.
+- **A Qwen4 chip image does not fit yet:** its weights need more weight positions than the die's addressing reaches, and its n-gram embedding and sparse attention choose rows and keys by data-dependent selection, which the gates' fixed routines cannot make. Qwen4 runs in the simulator, and its chip can be designed and estimated.
 - **Multi-chip speeds leave out the links' latency:** cycles are counted from each chip's microprogram, and in gates each single word taken from a link waits about a cycle more, about 1 to 3 % on Qwen3.8-27B ([benchmarks](docs/benchmarks.md#dies-sized-from-the-circuit)).
 - **The circuit-sized dies are slower than the estimate:** on Qwen3.8-27B the dies that fit the reticle reach about 3,220 tok/s on 12 dies instead of the estimated 3,750 on 13, mostly because attention at full context takes about a quarter of their cycles ([benchmarks](docs/benchmarks.md#dies-sized-from-the-circuit)).
 - **Dies with fewer vector units than heads** take the heads in rounds: the program repeats each loop over heads once a round, and each unit keeps a copy of its heads' cache for every round. Folding the layers into one loop, which would shrink the program to one layer's and matter on FPGAs, is still to be done ([full chip](docs/full-chip.md#a-fixed-microprogram)).

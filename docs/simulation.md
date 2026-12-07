@@ -26,7 +26,7 @@ llm2chip does not simulate a separate model of the chip. Everything starts from 
 
 ### Floating point
 
-The reference. Each architecture is written once from its original code (Qwen3.5 with Gated DeltaNet, Llama, Mistral, Qwen2/3, Gemma 1-3, DeepSeek V3 with latent attention and MoE routing, Janus-Pro, Show-o with MAGVIT-v2, the Qwen3.5 vision encoder). Every architecture with tiny random weights gives the same logits as `mlx-lm` (`tests/golden/plain`), and real Qwen3-0.6B matches 24 of 24 greedy tokens. Large matrix products run on the GPU: Metal on macOS, Vulkan on Windows and Linux.
+The reference. Each architecture is written once from its original code (Qwen3.5 with Gated DeltaNet, Qwen4 with gated residual streams, Qwen sparse attention and an n-gram embedding, Llama, Mistral, Qwen2/3, Gemma 1-3, DeepSeek V3 with latent attention and MoE routing, Janus-Pro, Show-o with MAGVIT-v2, the Qwen3.5 vision encoder, which Qwen4 shares). Every architecture with tiny random weights gives the same logits as `mlx-lm` (`tests/golden/plain`), and real Qwen3-0.6B matches 24 of 24 greedy tokens. Large matrix products run on the GPU: Metal on macOS, Vulkan on Windows and Linux.
 
 DeltaNet always uses the recurrent step, one token at a time, also while reading the prompt. The chunked form some implementations use is not what the hardware does; a test checks that both give the same result.
 

@@ -2,6 +2,8 @@
 
 Qwen3.5 reads images with an encoder of its own (a ViT) that turns each image into tokens the language model reads in place of `<|image_pad|>`. This document describes that encoder as llm2chip reproduces it, what already works and how it is taken to the circuit. It also covers the two image models that run on the chip: Janus-Pro, which draws, and Show-o, which draws and retouches.
 
+Qwen4 reads images with the same encoder: its vision tower is Qwen3.5's, and its checkpoints hold the same `vision_tower.*` tensors. One conversion difference matters — the mlx converters store the patch convolution channels last, [out, temporal, height, width, channels], while the PyTorch checkpoints keep it channels first — and the encoder reads either layout. Its tokens were checked against a port of the reference arithmetic stage by stage, and the model answers the colour of an image as the reference port does.
+
 ## The Qwen3.8-27B encoder
 
 It comes from `vision_config` and `model-vision.safetensors` (BF16 weights, about 460 M parameters).
