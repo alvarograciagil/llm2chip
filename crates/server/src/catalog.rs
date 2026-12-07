@@ -97,8 +97,9 @@ pub struct ImageAbility {
 /// What the checkpoint in `dir` does with images, from its configuration and files.
 pub fn image_ability(dir: &Path, config: &Value) -> ImageAbility {
     let model_type = config.get("model_type").and_then(Value::as_str).unwrap_or("");
-    // Qwen3.5's encoder and Janus's SigLIP are the two the simulator runs.
-    let reads = (sim::vision::VisionConfig::read(dir).ok().flatten().is_some() && model_type.starts_with("qwen3_5")) || (model_type == "janus" && config.get("vision_config").is_some());
+    // Qwen3.5's and Qwen4's encoder — Qwen4's vision tower is Qwen3.5's, the port reuses
+    // it — and Janus's SigLIP are the ones the simulator runs.
+    let reads = (sim::vision::VisionConfig::read(dir).ok().flatten().is_some() && (model_type.starts_with("qwen3_5") || model_type.starts_with("qwen4"))) || (model_type == "janus" && config.get("vision_config").is_some());
     // Models that draw emit image tokens a decoder turns into pixels: Janus describes its
     // generator apart, Chameleon and Emu3 a VQ model.
     let draws = ["gen_vision_config", "gen_head_config", "gen_aligner_config", "vq_config", "vqmodel_config"].iter().any(|key| config.get(key).is_some());

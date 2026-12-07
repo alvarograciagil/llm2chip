@@ -38,6 +38,497 @@ fn make_moe_checkpoint(dir: &Path) {
     w.write(&dir.join("model.safetensors"));
 }
 
+/// A two-layer Qwen4 (one Gated DeltaNet, one full attention) with the gated residual
+/// streams, small enough to build and run in a test. The MTP head is written but only
+/// compiled when `mtp_num_hidden_layers` is set to 1; no n-gram embedding: it is not
+/// compiled yet. hidden 8, vocab 16, query 16, kv 8, conv_dim 48,
+/// value_dim 16, 4 experts of 8, hc_count 2, lowrank 8, streams 16.
+fn qwen4_tiny_config() -> String {
+    serde_json::json!({
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 8, "vocab_size": 16,
+            "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 8,
+            "linear_num_key_heads": 2, "linear_key_head_dim": 8,
+            "linear_num_value_heads": 2, "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 4, "num_experts_per_tok": 2,
+            "moe_intermediate_size": 8, "shared_expert_intermediate_size": 8,
+            "hc_count": 2, "hc_lowrank": 8,
+            "layer_types": ["linear_attention", "full_attention"],
+            "full_attention_interval": 2, "num_hidden_layers": 2,
+            "output_gate_type": "sigmoid",
+            "partial_rotary_factor": 0.25,
+            "rope_parameters": { "rope_theta": 10000.0 },
+            "max_position_embeddings": 64, "rms_norm_eps": 1e-6,
+            "mtp_num_hidden_layers": 0
+        }
+    })
+    .to_string()
+}
+
+/// The tiny Qwen4 with Qwen Sparse Attention on its full-attention layer: two query
+/// heads of 8 over one key head, blocks of two keys, a budget of one block — the
+/// selection binds at the fourth token.
+fn qwen4_qsa_config() -> String {
+    qwen4_tiny_config().replace(
+        r#""mtp_num_hidden_layers":0"#,
+        r#""mtp_num_hidden_layers":0,"indexer_n_heads":2,"indexer_head_dim":8,"indexer_budget":2,"indexer_compress_ratio":2"#,
+    )
+}
+
+/// The tiny Qwen4 with its n-gram embedding at layer 0 (`ple_layer_ids` is one-indexed):
+/// two heads of 8, a table of two shards of 12 rows, an eos of 15.
+fn qwen4_ple_config() -> String {
+    qwen4_tiny_config().replace(
+        r#""mtp_num_hidden_layers":0"#,
+        r#""mtp_num_hidden_layers":0,"ngram_size":3,"heads_per_ngram":1,"ple_layer_ids":[1],"ple_embed_dim":16,"ple_conv_kernel_size":4,"eos_token_id":15"#,
+    )
+}
+
+fn make_qwen4_checkpoint(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut rng = Rng(0x0FEE_CBA9_8765_4321);
+    let mut w = Writer::default();
+    w.matrix("model.embed_tokens", 16, 8, &mut rng);
+    w.matrix("lm_head", 16, 8, &mut rng);
+    for l in 0..2 {
+        let p = |s: &str| format!("model.layers.{l}.{s}");
+        // The two gated residual connections of this layer.
+        for n in ["attn_hyper_connection", "mlp_hyper_connection"] {
+            let h = p(n);
+            w.floats(&format!("{h}.hc_norm.weight"), &[1.0; 16]);
+            w.matrix(&format!("{h}.input_mix_weight_down"), 8, 16, &mut rng);
+            w.matrix(&format!("{h}.input_mix_weight_up"), 16, 8, &mut rng);
+            w.matrix(&format!("{h}.block_inject_weight"), 2, 16, &mut rng);
+        }
+        // The mixture of experts.
+        w.matrix(&p("mlp.gate"), 4, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.gate_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.up_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.switch_mlp.down_proj"), 32, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.gate_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.up_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert.down_proj"), 8, 8, &mut rng);
+        w.matrix(&p("mlp.shared_expert_gate"), 1, 8, &mut rng);
+        if l == 0 {
+            // Gated DeltaNet.
+            w.matrix(&p("linear_attn.in_proj_qkv"), 48, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_z"), 16, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_a"), 2, 8, &mut rng);
+            w.matrix(&p("linear_attn.in_proj_b"), 2, 8, &mut rng);
+            w.floats(&format!("{}.weight", p("linear_attn.conv1d")), &[0.1; 192]);
+            w.floats(&p("linear_attn.A_log"), &[0.0; 2]);
+            w.floats(&p("linear_attn.dt_bias"), &[0.0; 2]);
+            w.floats(&format!("{}.weight", p("linear_attn.norm")), &[1.0; 16]);
+            w.matrix(&p("linear_attn.out_proj"), 8, 16, &mut rng);
+        } else {
+            // Full attention with an output gate.
+            w.matrix(&p("self_attn.q_proj"), 32, 8, &mut rng);
+            w.matrix(&p("self_attn.k_proj"), 8, 8, &mut rng);
+            w.matrix(&p("self_attn.v_proj"), 8, 8, &mut rng);
+            w.matrix(&p("self_attn.o_proj"), 8, 16, &mut rng);
+            w.floats(&format!("{}.weight", p("self_attn.q_norm")), &[1.0; 8]);
+            w.floats(&format!("{}.weight", p("self_attn.k_norm")), &[1.0; 8]);
+        }
+    }
+    // The mixer that combines the streams for the head.
+    w.floats("model.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
+    w.matrix("model.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
+    w.matrix("model.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
+    // The MTP draft head: the fused input, one attention layer inside the streams, the
+    // mixer, and the shared vocabulary head.
+    w.floats("mtp.pre_fc_norm_embedding.weight", &[1.0; 8]);
+    w.floats("mtp.pre_fc_norm_hidden.weight", &[1.0; 16]);
+    w.matrix("mtp.fc_embedding", 8, 8, &mut rng);
+    w.matrix("mtp.fc_hidden", 8, 8, &mut rng);
+    let p = |s: &str| format!("mtp.layers.0.{s}");
+    for n in ["attn_hyper_connection", "mlp_hyper_connection"] {
+        let h = p(n);
+        w.floats(&format!("{h}.hc_norm.weight"), &[1.0; 16]);
+        w.matrix(&format!("{h}.input_mix_weight_down"), 8, 16, &mut rng);
+        w.matrix(&format!("{h}.input_mix_weight_up"), 16, 8, &mut rng);
+        w.matrix(&format!("{h}.block_inject_weight"), 2, 16, &mut rng);
+    }
+    w.matrix(&p("mlp.gate"), 4, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.gate_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.up_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.switch_mlp.down_proj"), 32, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.gate_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.up_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert.down_proj"), 8, 8, &mut rng);
+    w.matrix(&p("mlp.shared_expert_gate"), 1, 8, &mut rng);
+    w.matrix(&p("self_attn.q_proj"), 32, 8, &mut rng);
+    w.matrix(&p("self_attn.k_proj"), 8, 8, &mut rng);
+    w.matrix(&p("self_attn.v_proj"), 8, 8, &mut rng);
+    w.matrix(&p("self_attn.o_proj"), 8, 16, &mut rng);
+    w.floats(&format!("{}.weight", p("self_attn.q_norm")), &[1.0; 8]);
+    w.floats(&format!("{}.weight", p("self_attn.k_norm")), &[1.0; 8]);
+    w.floats("mtp.hyper_connection_mixer.hc_norm.weight", &[1.0; 16]);
+    w.matrix("mtp.hyper_connection_mixer.input_mix_weight_down", 8, 16, &mut rng);
+    w.matrix("mtp.hyper_connection_mixer.input_mix_weight_up", 16, 8, &mut rng);
+    // The n-gram embedding of layer 0, only compiled when the config asks for it: the
+    // hash metadata as the checkpoint stores it, a table in two shards of twelve rows,
+    // and the projections, norms and convolution of the PLE layer.
+    let ints = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let q = "model.layers.0.ple";
+    w.tensor(&format!("{q}.ple_embedding.layer_multipliers"), "I64", &[3], ints(&[5, 7, 11]));
+    w.tensor(&format!("{q}.ple_embedding.ngram_heads_offsets"), "I64", &[2], ints(&[0, 13]));
+    w.tensor(&format!("{q}.ple_embedding.ngram_heads_vocab_sizes"), "I64", &[2], ints(&[13, 11]));
+    w.floats(&format!("{q}.ple_embedding.ngram_embedding.weight_scale"), &[1.0]);
+    w.matrix(&format!("{q}.ple_embedding.ngram_embedding.shards.0"), 12, 8, &mut rng);
+    w.matrix(&format!("{q}.ple_embedding.ngram_embedding.shards.1"), 12, 8, &mut rng);
+    w.matrix(&format!("{q}.key_proj"), 16, 16, &mut rng);
+    w.matrix(&format!("{q}.value_proj"), 8, 16, &mut rng);
+    w.floats(&format!("{q}.norm_key.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.norm_query.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.norm_conv.weight"), &[1.0; 16]);
+    w.floats(&format!("{q}.conv1d.weight"), &[0.1; 64]);
+    // Qwen Sparse Attention's indexer of the full-attention layer: the query and key
+    // projection of two heads of 8 plus one key head, and the two norms, only compiled
+    // when the config gives the indexer.
+    let x = "model.layers.1.self_attn.indexer";
+    w.matrix(&format!("{x}.index_qk_proj"), 24, 8, &mut rng);
+    w.floats(&format!("{x}.q_layernorm.weight"), &[1.0; 8]);
+    w.floats(&format!("{x}.k_layernorm.weight"), &[1.0; 8]);
+    w.write(&dir.join("model.safetensors"));
+}
+
+#[test]
+fn qwen4_runs_on_the_engine() {
+    let config = qwen4_tiny_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let mut engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let (logits, _) = engine.step(3, true).unwrap();
+    assert!(logits.is_some(), "the engine produced no logits for Qwen4");
+    assert_eq!(logits.unwrap().len(), 16);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The same Qwen4 run on the gates: the exact engine, with its weights in registers,
+/// computes the program in integer arithmetic, and every buffer it keeps must match the
+/// circuit bit for bit. This is what checks the gated-residual lowering.
+#[test]
+fn qwen4_runs_on_the_gates_and_matches_the_exact_engine() {
+    let config = qwen4_tiny_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-gates-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let tokens = [3u32, 7];
+    let c = DieConfig { reg_bits: 10, index_bits: 9, ..die_config() };
+    let GateRun { mut sim, layout, .. } = gates_after(&program, &dir, c, &tokens);
+    let mut vm = ExactEngine::new(compiler::compile_qwen4(&config).unwrap(), Weights::open(&dir).unwrap(), c.cell.activation_bits).unwrap().with_weights_in_registers();
+    for (position, token) in tokens.iter().enumerate() {
+        vm.step(*token, position + 1 == tokens.len()).unwrap();
+    }
+    let mut checked = 0;
+    for (buffer, length) in program.buffers.iter().enumerate().filter(|(b, _)| !layout.is_spread(*b) && !layout.is_overwritten(*b)) {
+        let (gates, fast) = (layout.register_of(buffer), vm.register_of(buffer));
+        for index in 0..*length as u32 {
+            let (mantissa, _) = read_block_value(&mut sim, c, gates, index);
+            assert_eq!(mantissa, vm.mantissa(fast, index), "buffer {buffer}, element {index}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no buffers were compared");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The Qwen4 MTP draft head on the gates: fed from the residual streams — not the mixed
+/// vector — it fuses the next token, runs its attention layer inside the streams, and its
+/// logits must match the exact engine bit for bit.
+#[test]
+fn qwen4_draft_head_runs_on_the_gates() {
+    let config = qwen4_tiny_config().replace(r#""mtp_num_hidden_layers":0"#, r#""mtp_num_hidden_layers":1"#);
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-mtp-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let draft = program.draft.as_ref().expect("the config asks for an MTP head");
+    let tokens = [3u32, 7];
+    let next = 5u32;
+
+    let mut vm = ExactEngine::new(compiler::compile_qwen4(&config).unwrap(), Weights::open(&dir).unwrap(), 16).unwrap().with_weights_in_registers();
+    for (position, token) in tokens.iter().enumerate() {
+        vm.step(*token, position + 1 == tokens.len()).unwrap();
+    }
+    vm.feed_draft_from_main();
+    vm.draft(next, true).unwrap();
+
+    let c = DieConfig { reg_bits: 10, index_bits: 9, ..die_config() };
+    let GateRun { mut sim, layout, code, .. } = gates_after(&program, &dir, c, &tokens);
+    enter(&mut sim, &code, ENTRY_FEED_FROM_MAIN, next, 0);
+    enter(&mut sim, &code, ENTRY_DRAFT, next, 0);
+    enter(&mut sim, &code, ENTRY_DRAFT_LOGITS, next, 0);
+    for index in 0..program.vocab as u32 {
+        let (mantissa, _) = read_block_value(&mut sim, c, layout.register_of(draft.logits), index);
+        assert_eq!(mantissa, vm.mantissa(vm.register_of(draft.logits), index), "elemento {index}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Qwen4's n-gram embedding on the engine: the token history hashed into rows across the
+/// shards, the values gated per stream and convolved — the branch's buffer must be the
+/// one computed here from the checkpoint, step by step.
+#[test]
+fn qwen4_reads_its_n_gram_table_on_the_engine() {
+    use compiler::Op;
+    let config = qwen4_ple_config();
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-ple-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+    let program = compiler::compile_qwen4(&config).unwrap();
+    let index = program
+        .ops
+        .iter()
+        .position(|i| matches!(i.op, Op::Ple { .. }))
+        .expect("the config asks for a PLE layer");
+    let ple = &program.ops[index];
+    let Op::Ple { prefix, dst, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, eos, .. } = &ple.op else { unreachable!() };
+    let (prefix, dst, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, eos) = (prefix.clone(), *dst, *ngram_size, *heads, *embed_dim, *hidden, *hc_count, *kernel, *dilation, *eos);
+
+    let weights = Weights::open(&dir).unwrap();
+    let multipliers = weights.ints(&format!("{prefix}.ple_embedding.layer_multipliers")).unwrap();
+    let offsets = weights.ints(&format!("{prefix}.ple_embedding.ngram_heads_offsets")).unwrap();
+    let sizes = weights.ints(&format!("{prefix}.ple_embedding.ngram_heads_vocab_sizes")).unwrap();
+    let scale = weights.floats(&format!("{prefix}.ple_embedding.ngram_embedding.weight_scale")).unwrap()[0];
+    // The first row of each shard in the joined table.
+    let mut shard_offsets = vec![0usize];
+    for k in 0.. {
+        match weights.shape(&format!("{prefix}.ple_embedding.ngram_embedding.shards.{k}.weight")) {
+            Some(shape) => shard_offsets.push(shard_offsets[k] + shape[0]),
+            None => break,
+        }
+    }
+    let embed = weights.matrix("model.embed_tokens").unwrap();
+    let key_proj = weights.matrix(&format!("{prefix}.key_proj")).unwrap();
+    let value_proj = weights.matrix(&format!("{prefix}.value_proj")).unwrap();
+    let norm_key = weights.floats(&format!("{prefix}.norm_key.weight")).unwrap();
+    let norm_query = weights.floats(&format!("{prefix}.norm_query.weight")).unwrap();
+    let norm_conv = weights.floats(&format!("{prefix}.norm_conv.weight")).unwrap();
+    let conv_w = weights.floats(&format!("{prefix}.conv1d.weight")).unwrap();
+
+    let group_norm = |x: &[f32], w: &[f32]| -> Vec<f32> {
+        let mut out = vec![0f32; x.len()];
+        for (g, chunk) in x.chunks_exact(hidden).enumerate() {
+            let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+            let inv = 1.0 / (mean + 1e-6).sqrt();
+            for (j, (o, &c)) in out[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                *o = c * inv * (1.0 + w[g * hidden + j]);
+            }
+        }
+        out
+    };
+
+    let mut engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let tokens = [3u32, 7, 5];
+    let mut history = vec![eos as i64; ngram_size - 1];
+    let channels = hc_count * hidden;
+    let state_rows = (kernel - 1) * dilation;
+    let mut conv_state = vec![0f32; state_rows * channels];
+    for (step, &token) in tokens.iter().enumerate() {
+        // The streams at this layer: the embedding tiled, as StreamInit leaves them.
+        let row = embed.row(token as usize, hidden).unwrap();
+        let streams: Vec<f32> = (0..hc_count).flat_map(|_| row.clone()).collect();
+
+        // The shifted views of the history and the hashed rows, head by head.
+        let mut full = history.clone();
+        full.push(token as i64);
+        let mut shifted = vec![vec![eos as i64; full.len()]; ngram_size];
+        for s in 0..ngram_size {
+            let mut segment_start = 0i64;
+            for (p, &t) in full.iter().enumerate() {
+                let source = p as i64 - s as i64;
+                if source >= 0 && p as i64 - segment_start >= s as i64 {
+                    shifted[s][p] = full[source as usize];
+                }
+                if t == eos as i64 {
+                    segment_start = p as i64 + 1;
+                }
+            }
+        }
+        let dim = embed_dim / heads;
+        let per_ngram = heads / (ngram_size - 1);
+        let last = full.len() - 1;
+        let mut emb = vec![0f32; embed_dim];
+        for ngram in 2..=ngram_size {
+            let mut mixed = shifted[0][last] * multipliers[0];
+            for p in 1..ngram {
+                mixed ^= shifted[p][last] * multipliers[p];
+            }
+            for j in 0..per_ngram {
+                let h = (ngram - 2) * per_ngram + j;
+                let r = mixed % sizes[h] + offsets[h];
+                let shard = shard_offsets.partition_point(|&start| start <= r as usize) - 1;
+                let m = weights.matrix(&format!("{prefix}.ple_embedding.ngram_embedding.shards.{shard}")).unwrap();
+                let values = m.row(r as usize - shard_offsets[shard], dim).unwrap();
+                emb[h * dim..(h + 1) * dim].copy_from_slice(&values.iter().map(|v| v * scale).collect::<Vec<_>>());
+            }
+        }
+
+        // The keys and the queries, the per-stream gate, the convolution, the branch.
+        let mut keys = vec![0f32; channels];
+        key_proj.apply(&emb, &mut keys);
+        let keys = group_norm(&keys, &norm_key);
+        let queries = group_norm(&streams, &norm_query);
+        let mut values = vec![0f32; hidden];
+        value_proj.apply(&emb, &mut values);
+        let mut gated = vec![0f32; channels];
+        for s in 0..hc_count {
+            let dot: f32 = keys[s * hidden..(s + 1) * hidden].iter().zip(&queries[s * hidden..(s + 1) * hidden]).map(|(a, b)| a * b).sum();
+            let g = dot / (hidden as f32).sqrt();
+            let g = g.signum() * g.abs().max(1e-6).sqrt();
+            let sigmoid = 1.0 / (1.0 + (-g).exp());
+            for j in 0..hidden {
+                gated[s * hidden + j] = sigmoid * values[j];
+            }
+        }
+        let normed = group_norm(&gated, &norm_conv);
+        let mut conv_out = vec![0f32; channels];
+        for c in 0..channels {
+            let mut acc = 0f32;
+            for i in 0..kernel {
+                let r = i * dilation;
+                let v = if r < state_rows { conv_state[r * channels + c] } else { normed[r - state_rows] };
+                acc += v * conv_w[c * kernel + i];
+            }
+            conv_out[c] = acc * (1.0 / (1.0 + (-acc).exp()));
+        }
+        conv_state.copy_within(channels.., 0);
+        conv_state[(state_rows - 1) * channels..].copy_from_slice(&normed);
+        let expected: Vec<f32> = gated.iter().zip(&conv_out).map(|(a, b)| a + b).collect();
+
+        let (logits, _) = engine.step(token, true).unwrap();
+        assert!(logits.is_some(), "the engine produced no logits for Qwen4");
+        assert_eq!(engine.buffer(dst).len(), expected.len());
+        assert!(expected.iter().any(|v| v.abs() > 1e-3), "the branch is all zeros at step {step}, the check would be vacuous");
+        for (i, (got, want)) in engine.buffer(dst).iter().zip(&expected).enumerate() {
+            assert!((got - want).abs() <= 1e-5 * want.abs().max(1.0), "elemento {i} del paso {step}: {got} contra {want}");
+        }
+        history.push(token as i64);
+        history.drain(..history.len() - (ngram_size - 1));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Qwen4's sparse attention on the engine: while the key history holds no more complete
+/// blocks than the budget, the attention reads every causal key — the same logits as the
+/// model without the indexer. Once the selection binds, the mask is the top blocks by
+/// score widened to their tokens plus the incomplete tail, computed here from the
+/// checkpoint, and the attention reads only those keys.
+#[test]
+fn qwen4_attends_over_the_keys_its_indexer_selected() {
+    use compiler::Op;
+    let dir = std::env::temp_dir().join(format!("llm2chip-qwen4-qsa-{}", std::process::id()));
+    make_qwen4_checkpoint(&dir);
+
+    let weights = Weights::open(&dir).unwrap();
+    let prefix = "model.layers.1.self_attn.indexer";
+    let projection = weights.matrix(&format!("{prefix}.index_qk_proj")).unwrap();
+    let q_norm = weights.floats(&format!("{prefix}.q_layernorm.weight")).unwrap();
+    let k_norm = weights.floats(&format!("{prefix}.k_layernorm.weight")).unwrap();
+    let (heads, head_dim, ratio, topk) = (2usize, 8usize, 2usize, 1usize);
+
+    let plain = qwen4_tiny_config();
+    let sparse = qwen4_qsa_config();
+    let program = compiler::compile_qwen4(&sparse).unwrap();
+    let index = program.ops.iter().position(|i| matches!(i.op, Op::QsaIndex { .. })).expect("the config asks for an indexer");
+    let src = match &program.ops[index].op {
+        Op::QsaIndex { src, .. } => *src,
+        _ => unreachable!(),
+    };
+    let mut dense = Engine::new(compiler::compile_qwen4(&plain).unwrap(), Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+    let mut selected_engine = Engine::new(program, Weights::open(&dir).unwrap(), Numeric::Float).unwrap();
+
+    // The keys and positions the indexer caches, and the queries it rotates, computed
+    // here as it computes them.
+    let rms = |x: &[f32], w: &[f32]| -> Vec<f32> {
+        let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let inv = 1.0 / (mean + 1e-6).sqrt();
+        x.iter().zip(w).map(|(v, &g)| v * inv * (1.0 + g)).collect()
+    };
+    let rotate = |x: &mut [f32], position: u64| {
+        // One frequency pair: the rotary takes the first two of the eight dimensions,
+        // and at theta 10000 its single frequency turns by one radian per position.
+        let (c, s) = ((position as f32).cos(), (position as f32).sin());
+        let original = x[..2].to_vec();
+        x[0] = original[0] * c - original[1] * s;
+        x[1] = original[1] * c + original[0] * s;
+    };
+    let mut keys: Vec<Vec<f32>> = Vec::new();
+    let mut positions: Vec<u64> = Vec::new();
+
+    let tokens = [3u32, 7, 5, 2, 9];
+    for (step, &token) in tokens.iter().enumerate() {
+        let dense_logits = dense.step(token, true).unwrap().0.map(|l| l.to_vec());
+        let sparse_logits = selected_engine.step(token, true).unwrap().0.map(|l| l.to_vec());
+        // This step's projection: the queries and the raw key the indexer caches.
+        let mixed = selected_engine.buffer(src).to_vec();
+        let mut qk = vec![0f32; (heads + 1) * head_dim];
+        projection.apply(&mixed, &mut qk);
+        let queries: Vec<Vec<f32>> = qk[..heads * head_dim]
+            .chunks_exact(head_dim)
+            .map(|h| {
+                let mut v = rms(h, &q_norm);
+                rotate(&mut v, step as u64);
+                v
+            })
+            .collect();
+        keys.push(qk[heads * head_dim..].to_vec());
+        positions.push(step as u64);
+        let complete = keys.len() / ratio;
+
+        if complete <= topk {
+            // The selection does not bind: both engines read every causal key.
+            assert_eq!(dense_logits, sparse_logits, "los logits difieren antes de que vincule la selección");
+            assert!(selected_engine.qsa_selection(0).is_none(), "la selección se activó temprano en el paso {step}");
+            continue;
+        }
+
+        // The pooled blocks: each one's mean, normalized and rotated at its first
+        // token's position, scored against every query head.
+        let mut scores = vec![0f32; complete];
+        for b in 0..complete {
+            let mut pooled = vec![0f32; head_dim];
+            for r in 0..ratio {
+                for (p, &k) in pooled.iter_mut().zip(&keys[b * ratio + r]) {
+                    *p += k;
+                }
+            }
+            pooled.iter_mut().for_each(|v| *v /= ratio as f32);
+            let normed = rms(&pooled, &k_norm);
+            let mut normed = normed;
+            rotate(&mut normed, positions[b * ratio]);
+            for h in 0..heads {
+                let dot: f32 = queries[h].iter().zip(&normed).map(|(a, b)| a * b).sum();
+                scores[b] += dot.max(0.0);
+            }
+        }
+        scores.iter_mut().for_each(|v| *v /= (head_dim as f32).sqrt());
+
+        // The top blocks by score, ties to the lower index, widened to their tokens, and
+        // the incomplete tail after them.
+        let winner = scores
+            .iter()
+            .enumerate()
+            .max_by(|(i, a), (j, b)| a.total_cmp(b).then(j.cmp(i)))
+            .map(|(i, _)| i)
+            .expect("there is at least one block");
+        let tokens_count = keys.len();
+        let mut expected = vec![false; tokens_count];
+        for r in 0..ratio {
+            expected[winner * ratio + r] = true;
+        }
+        for t in complete * ratio..tokens_count {
+            expected[t] = true;
+        }
+        assert_eq!(selected_engine.qsa_selection(0), Some(expected.as_slice()), "la selección difiere en el paso {step}");
+        assert_ne!(dense_logits, sparse_logits, "los logits coinciden aunque la atención se restringió en el paso {step}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The longest context the die of these tests is built for.
 const CHIP_TOKENS: usize = 8;
 

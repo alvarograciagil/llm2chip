@@ -298,8 +298,34 @@ impl VisionTower {
         let c = &self.config;
         let (count, hidden) = (image.rows * image.cols, c.hidden);
         let patch_size = 3 * c.temporal * c.patch * c.patch;
-        let mut x = linear(&image.values, patch_size, &self.tensor("patch_embed.proj.weight")?, &self.tensor("patch_embed.proj.bias")?);
-
+        // The mlx converters store the patch convolution channels last — [out, temporal,
+        // height, width, channels] — while the PyTorch checkpoints keep [out, channels,
+        // temporal, height, width], and patches() packs its values channels first. A
+        // channels-last table meets its values turned around, patch by patch.
+        let channels_last = self
+            .weights
+            .shape("vision_tower.patch_embed.proj.weight")
+            .is_some_and(|shape| shape.len() == 5 && shape[4] == 3 && shape[1] == c.temporal);
+        let values = if channels_last {
+            let (t, p) = (c.temporal, c.patch);
+            let per_channel = t * p * p;
+            let mut turned = Vec::with_capacity(image.values.len());
+            for patch in image.values.chunks(3 * per_channel) {
+                for ti in 0..t {
+                    for py in 0..p {
+                        for px in 0..p {
+                            for ci in 0..3 {
+                                turned.push(patch[ci * per_channel + ti * (p * p) + py * p + px]);
+                            }
+                        }
+                    }
+                }
+            }
+            turned
+        } else {
+            image.values.clone()
+        };
+        let mut x = linear(&values, patch_size, &self.tensor("patch_embed.proj.weight")?, &self.tensor("patch_embed.proj.bias")?);
         for (patch, row) in self.positions(image.rows, image.cols)?.iter().enumerate() {
             for (v, e) in x[patch * hidden..(patch + 1) * hidden].iter_mut().zip(row) {
                 *v += e;
@@ -348,7 +374,6 @@ impl VisionTower {
             });
             let projected = linear(&attended, hidden, &p("attn.proj.weight")?, &p("attn.proj.bias")?);
             x.iter_mut().zip(&projected).for_each(|(v, a)| *v += a);
-
             let mut normed = x.clone();
             layer_norm(&mut normed, hidden, &p("norm2.weight")?, &p("norm2.bias")?);
             let mut up = linear(&normed, hidden, &p("mlp.linear_fc1.weight")?, &p("mlp.linear_fc1.bias")?);

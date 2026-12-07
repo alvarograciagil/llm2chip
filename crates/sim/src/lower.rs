@@ -2,7 +2,7 @@
 //! The same code drives the gates (through microcode) and the exact virtual machine.
 
 use crate::weights::{CellRow, Weights};
-use compiler::{Inst, Op, Program, RopeScaling};
+use compiler::{GateFn, Inst, Op, Program, RopeScaling};
 use netlist::block::{FN_ASINH, FN_GELU, FN_GELU_TANH, FN_SIN, FN_TANH};
 
 /// Radians to the input of the sine's table, which holds one period over 16.
@@ -119,6 +119,9 @@ fn buffer_groups(program: &Program) -> (Vec<usize>, Vec<bool>) {
     let mut kept = vec![program.logits, program.final_hidden];
     if let Some(draft) = &program.draft {
         kept.extend([draft.hidden_in, draft.hidden_out, draft.logits]);
+        // The draft head is fed from a main buffer of its own when it is not the final
+        // hidden state: Qwen4's reads the residual streams, which must outlive the body.
+        kept.extend(draft.source.iter().copied());
         kept.extend(draft.ops.iter().flat_map(|i| { let (r, w) = i.op.buffers(); r.into_iter().chain(w) }));
     }
     if let Some(image) = program.codes() {
@@ -175,6 +178,19 @@ fn matrices_of(program: &Program, op: &Op) -> Vec<(String, usize, usize)> {
             ]
         }
         Op::Mla { embed, unembed, heads, nope, lora, value_dim, .. } => vec![(embed.clone(), heads * lora, *nope), (unembed.clone(), heads * value_dim, *lora)],
+        Op::HyperMix { src, down, up, inject, hc_count, hidden, lowrank, .. } => {
+            let streams = (*hc_count as usize) * (*hidden as usize);
+            let _ = program.buffers[*src];
+            let mut list = vec![
+                (down.clone(), *lowrank as usize, streams),
+                (up.clone(), streams, *lowrank as usize),
+            ];
+            if let Some(inject) = inject {
+                list.push((inject.clone(), *hc_count as usize, streams));
+            }
+            list
+        }
+        Op::StreamMatvec { matrix, hidden, .. } => vec![(matrix.clone(), *hidden as usize, *hidden as usize)],
         Op::SigmoidMoe { prefix, src, experts, intermediate, shared_intermediate, .. } => {
             let hidden = program.buffers[*src];
             let mut list = vec![
@@ -347,6 +363,14 @@ fn buffers_read(op: &Op) -> Vec<usize> {
         Op::LoadRow { store, .. } | Op::LoadRows { store, .. } => vec![*store],
         Op::StoreRow { src, store } => vec![*src, *store],
         Op::GroupNorm { src, sums, squares, .. } => vec![*src, *sums, *squares],
+        Op::StreamInit { src, .. } => vec![*src],
+        Op::HyperMix { src, .. } => vec![*src],
+        Op::HyperWrite { streams, branch, gains, .. } => vec![*streams, *branch, *gains],
+        Op::StreamMatvec { src, .. } => vec![*src],
+        Op::StreamBroadcastAdd { embed, streams, .. } => vec![*embed, *streams],
+        Op::Ple { src, .. } => vec![*src],
+        Op::QsaIndex { src, .. } => vec![*src],
+        Op::QsaAttn { query, .. } => vec![*query],
     }
 }
 
@@ -874,6 +898,14 @@ impl Layout {
                 Op::SoftCap { cap, .. } => {
                     store(format!("escala:{}", 1.0 / cap), vec![1.0 / *cap as f64], &mut setup, &mut small);
                     store(format!("escala:{cap}"), vec![*cap as f64], &mut setup, &mut small);
+                }
+                Op::HyperMix { norm, hc_count, .. } => {
+                    // Qwen4's norms are 1 + weight, so the offset is baked into the stored gain.
+                    let name = format!("{norm}.weight");
+                    let values = weights.floats(&name)?.iter().map(|w| (*w + 1.0) as f64).collect();
+                    store(name, values, &mut setup, &mut small);
+                    store(format!("escala:{}", 1.0 / *hc_count as f32), vec![1.0 / *hc_count as f64], &mut setup, &mut small);
+                    store(format!("escala:{}", 2.0), vec![2.0f64], &mut setup, &mut small);
                 }
                 _ => {}
             }
@@ -2151,8 +2183,11 @@ impl Layout {
 
     pub fn feed_draft<O: BlockOps>(&self, ops: &mut O, program: &Program, from_main: bool) {
         let Some(draft) = &program.draft else { return };
-        let source = if from_main { program.final_hidden } else { draft.hidden_out };
-        ops.copy_part(self.reg(source), 0.into(), self.reg(draft.hidden_in), 0.into(), (program.hidden as u32).into());
+        // Qwen4's draft head reads the residual streams, not the final hidden state, and
+        // its streams are longer than the hidden state: take the source buffer's length.
+        let source = if from_main { draft.source.unwrap_or(program.final_hidden) } else { draft.hidden_out };
+        let len = program.buffers[source] as u32;
+        ops.copy_part(self.reg(source), 0.into(), self.reg(draft.hidden_in), 0.into(), len.into());
     }
 
     fn load_rope<O: BlockOps>(&self, ops: &mut O, program: &Program, position: O::N) {
@@ -2305,6 +2340,63 @@ impl Layout {
         let size = |buffer: usize| -> O::N { (program.buffers[buffer] as u32).into() };
         let zero: O::N = 0.into();
         match op {
+            Op::StreamInit { src, dst, hc_count } => {
+                let hidden = program.buffers[*src] as u32;
+                ops.each((*hc_count as u32).into(), |ops, s| {
+                    ops.copy_part(self.reg(*src), zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::HyperMix { src, norm, down, up, inject, hc_count, hidden, lowrank, mixed, gains } => {
+                self.lower_hyper_mix(ops, program, *src, norm, down, up, inject.as_deref(), *hc_count as u32, *hidden as u32, *lowrank as u32, *mixed, *gains);
+            }
+            Op::HyperWrite { streams, branch, gains, hc_count, dst, .. } => {
+                let hidden = program.buffers[*branch] as u32;
+                let (scalar, scaled, st, sum) = (t[50], t[51], t[52], t[53]);
+                ops.each((*hc_count as u32).into(), |ops, s| {
+                    ops.copy_part(self.reg(*gains), s, scalar, zero, 1.into());
+                    ops.scale(scalar, self.reg(*branch), scaled, hidden.into());
+                    ops.copy_part(self.reg(*streams), s * hidden, st, zero, hidden.into());
+                    ops.add(st, scaled, sum, hidden.into());
+                    ops.copy_part(sum, zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::StreamMatvec { matrix, src, dst, hc_count, hidden } => {
+                // The same matrix over every stream in turn: each stream through a pair of
+                // temporaries, since a product reads its whole source and writes its whole
+                // destination.
+                let hidden = *hidden as u32;
+                let weight = self.weights[matrix];
+                let (vin, vout) = (t[58], t[59]);
+                ops.each((*hc_count as u32).into(), |ops, s| {
+                    ops.copy_part(self.reg(*src), s * hidden, vin, zero, hidden.into());
+                    ops.matvec(matrix, weight, zero, vin, vout, hidden, hidden);
+                    ops.copy_part(vout, zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::StreamBroadcastAdd { embed, streams, hidden, dst } => {
+                let hidden = *hidden as u32;
+                let count = (program.buffers[*dst] / hidden as usize) as u32;
+                let (ea, sa, sum) = (t[58], t[59], t[60]);
+                ops.each(count.into(), |ops, s| {
+                    ops.copy_part(self.reg(*embed), zero, ea, zero, hidden.into());
+                    ops.copy_part(self.reg(*streams), s * hidden, sa, zero, hidden.into());
+                    ops.add(ea, sa, sum, hidden.into());
+                    ops.copy_part(sum, zero, self.reg(*dst), s * hidden, hidden.into());
+                });
+            }
+            Op::Ple { .. } => {
+                // The n-gram rows depend on the token history through a 64-bit hash: the
+                // table is read row by row from memory the die does not carry, which is
+                // the engine's job, not the gates'.
+                return Err("the n-gram embedding reads a sharded table the gates do not carry".into());
+            }
+            Op::QsaIndex { .. } | Op::QsaAttn { .. } => {
+                // The selection is a top-k over scores of every cached block: a choice
+                // that changes with the token, which the gates' fixed attention does not
+                // make. The engine runs Qwen4's sparse attention; the gates attend over
+                // every cached key.
+                return Err("the sparse attention's key selection is the engine's, not the gates'".into());
+            }
             Op::EmbRead { dst, .. } if self.from_image.get() => {
                 let output = program.rows().ok_or("this model does not read images")?.output;
                 let len = program.buffers[*dst] as u32;
@@ -2788,7 +2880,7 @@ impl Layout {
                 ops.gather_heads_at(&parts, self.reg(*dst), h0 as u32 * vd);
                 ops.heads_across_chips(false);
             }
-            Op::RmsGated { src, z, weight, block, dst } => {
+            Op::RmsGated { src, z, weight, block, gate, dst } => {
                 let count = program.buffers[*src] / block;
                 let w = self.small[&format!("{weight}.weight")];
                 let by_head = self.delta_outputs.contains(src);
@@ -2824,10 +2916,15 @@ impl Layout {
                         ops.copy_part(z, b * d, t[45], 0.into(), d.into());
                         ops.normalize(t[45], d.into());
                         // SiLU's small values would be lost next to its peak, so z and its
-                        // sigmoid are applied one after the other.
+                        // sigmoid are applied one after the other; the sigmoid gate takes
+                        // the normalized vector straight to its sigmoid.
                         ops.function(FN_SIGMOID, t[45], t[46], d.into());
-                        ops.multiply(t[44], t[45], t[38], d.into());
-                        ops.multiply(t[38], t[46], first_part + offset, d.into());
+                        if matches!(gate, GateFn::Silu) {
+                            ops.multiply(t[44], t[45], t[38], d.into());
+                            ops.multiply(t[38], t[46], first_part + offset, d.into());
+                        } else {
+                            ops.multiply(t[44], t[46], first_part + offset, d.into());
+                        }
                         ops.align_heads(first_part + offset, d);
                     });
                 });
@@ -2927,6 +3024,40 @@ impl Layout {
         ops.multiply(t[38], up, product, shared.into());
         ops.matvec(&matrix("shared_experts.down_proj"), reg_of("shared_experts.down_proj"), 0.into(), product, down, hidden, shared);
         ops.add(mixed, down, dst, hidden_n);
+    }
+
+    /// Qwen4's gated-residual mixture in gates: a grouped RMS norm of the streams — one
+    /// group of `hidden` per stream — a low-rank sigmoid gate, and the mean over streams
+    /// of the gated streams. With `inject`, the per-stream gains the output is written back.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_hyper_mix<O: BlockOps>(&self, ops: &mut O, program: &Program, src: usize, norm: &str, down: &str, up: &str, inject: Option<&str>, hc_count: u32, hidden: u32, lowrank: u32, mixed: usize, gains: Option<usize>) {
+        let t = &self.temporaries;
+        let zero: O::N = 0.into();
+        let streams = program.buffers[src] as u32;
+        let one_over_hc = self.small[&format!("escala:{}", 1.0 / hc_count as f32)];
+        // normed = grouped RMS norm over the streams.
+        let w = self.small[&format!("{norm}.weight")];
+        let (first, mine) = self.heads_of(src, hc_count);
+        let (normed, mix_low, scaled, mix, product) = (t[46], t[47], t[48], t[49], t[50]);
+        self.rms_blocks_of(ops, self.reg(src), Some(w), hidden as usize, (first as usize, mine as usize, hc_count as usize), normed);
+        // mix_low = silu(W_down · normed / hc_count)
+        ops.matvec(down, self.weights[down], zero, normed, mix_low, lowrank, streams);
+        ops.scale(one_over_hc, mix_low, scaled, lowrank.into());
+        self.silu(ops, scaled, mix_low, lowrank);
+        // mix = sigmoid(W_up · mix_low)
+        ops.matvec(up, self.weights[up], zero, mix_low, mix, streams, lowrank);
+        ops.function(FN_SIGMOID, mix, mix, streams.into());
+        // product = mix · normed; mixed[j] is the mean over streams of product[s·hidden+j].
+        ops.multiply(mix, normed, product, streams.into());
+        ops.dots(self.ones, product, self.reg(mixed), hidden.into(), hc_count.into(), |j, s| ((self.ones, s), (product, s * hidden + j)));
+        ops.scale(one_over_hc, self.reg(mixed), self.reg(mixed), hidden.into());
+        if let (Some(inject), Some(g)) = (inject, gains) {
+            let (inj, shaped) = (t[51], t[52]);
+            ops.matvec(inject, self.weights[inject], zero, normed, inj, hc_count, streams);
+            ops.scale(one_over_hc, inj, shaped, hc_count.into());
+            ops.function(FN_SIGMOID, shaped, self.reg(g), hc_count.into());
+            ops.scale(self.small[&format!("escala:{}", 2.0)], self.reg(g), self.reg(g), hc_count.into());
+        }
     }
 
     /// Routes to the `top_k` experts. Selection uses only static operations, so the

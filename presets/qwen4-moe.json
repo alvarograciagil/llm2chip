@@ -1,0 +1,7 @@
+{
+ "id": "qwen4-moe",
+ "name": "Qwen4-35B-A3B (MoE) in SRAM",
+ "model": "qwen4-35b-a3b",
+ "description": "A mixture of experts with Qwen Sparse Attention and gated residual streams: each token wakes only 3 B parameters. Its 20 B n-gram table is read a row at a time, so the chip carries it as built-in memory.",
+ "params": { "target_tok_s": 4000, "max_params_g": 57 }
+}

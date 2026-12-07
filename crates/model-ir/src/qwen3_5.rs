@@ -290,7 +290,7 @@ fn add_mtp_head(d: &Dims, tensors: &mut Vec<WeightTensor>, stages: &mut Vec<Stag
     stages.push(matvec("mtp: lm_head", None, b, d.vocab * d.hidden));
 }
 
-fn vision_shape(vision: &Value) -> Result<VisionShape, ModelError> {
+pub(crate) fn vision_shape(vision: &Value) -> Result<VisionShape, ModelError> {
     let or = |key: &str, default: u64| vision.get(key).and_then(Value::as_u64).unwrap_or(default);
     Ok(VisionShape {
         depth: require_u64(vision, "depth")?,
@@ -304,7 +304,7 @@ fn vision_shape(vision: &Value) -> Result<VisionShape, ModelError> {
 }
 
 /// The encoder's blocks, its patch and position embeddings and the merger.
-fn vision_tensors(vision: &Value) -> Result<Vec<WeightTensor>, ModelError> {
+pub(crate) fn vision_tensors(vision: &Value) -> Result<Vec<WeightTensor>, ModelError> {
     let v = vision_shape(vision)?;
     let attention = v.depth * 4 * v.hidden * v.hidden;
     let mlp = v.depth * 2 * v.hidden * v.intermediate;

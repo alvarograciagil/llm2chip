@@ -1,7 +1,7 @@
 //! The microprogram interpreter. One call to `step` is one token through the chip.
 
 use crate::weights::Weights;
-use compiler::{Op, Program};
+use compiler::{GateFn, Op, Program};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use web_time::Instant;
@@ -113,6 +113,31 @@ struct Kv {
     width: usize,
 }
 
+/// One PLE layer's state: the hash metadata of its n-gram table, the shards' row counts,
+/// the token history the rows are hashed from, and the dilated convolution's state.
+struct PleState {
+    multipliers: Vec<i64>,
+    offsets: Vec<i64>,
+    sizes: Vec<i64>,
+    scale: f32,
+    /// The base name of each shard, and the first row of each in the joined table.
+    shard_names: Vec<String>,
+    shard_offsets: Vec<usize>,
+    /// The token that ends a segment in the history, filling the shifts before it.
+    eos: i64,
+    history: Vec<i64>,
+    conv: Vec<f32>,
+}
+
+/// One Qwen Sparse Attention layer's indexer state: the raw keys cached in token order,
+/// the rotary positions they took, and the token selection the latest step made.
+struct QsaState {
+    keys: Vec<f32>,
+    positions: Vec<[u64; 3]>,
+    selected: Vec<bool>,
+    active: bool,
+}
+
 pub struct Engine {
     program: Program,
     weights: Weights,
@@ -121,6 +146,10 @@ pub struct Engine {
     kv: Vec<Kv>,
     delta: Vec<Vec<f32>>,
     conv: Vec<Vec<f32>>,
+    /// One entry per PLE layer, in the order its slot numbers them.
+    ple: Vec<PleState>,
+    /// One entry per sparse-attention layer, in the order its slot numbers them.
+    qsa: Vec<QsaState>,
     position: u64,
     numeric: Numeric,
     inverse_freq: [Vec<f32>; 2],
@@ -165,6 +194,34 @@ fn round_block(values: &mut [f32], bits: u32) {
     }
 }
 
+/// The position rotary frequency `i` follows among the three, as `Engine::frequency_position`.
+fn frequency_position_in(i: usize, mrope: Option<[usize; 3]>, positions: &[u64; 3]) -> u64 {
+    match mrope {
+        Some([_, rows, _]) if i % 3 == 1 && i < 3 * rows => positions[1],
+        Some([_, _, cols]) if i % 3 == 2 && i < 3 * cols => positions[2],
+        _ => positions[0],
+    }
+}
+
+/// The rotary transform of the leading dimensions of `x`, as the Rope operation applies
+/// it: each pair `(i, half + i)` turns by the frequency `i` at its position.
+fn rotate_at(x: &mut [f32], freq: &[f32], mrope: Option<[usize; 3]>, positions: [u64; 3]) {
+    let (cos, sin): (Vec<f32>, Vec<f32>) = freq
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let position = frequency_position_in(i, mrope, &positions) as f32;
+            ((position * f).cos(), (position * f).sin())
+        })
+        .unzip();
+    let half = cos.len();
+    let original: Vec<f32> = x[..2 * half].to_vec();
+    for i in 0..half {
+        x[i] = original[i] * cos[i] - original[half + i] * sin[i];
+        x[half + i] = original[half + i] * cos[i] + original[i] * sin[i];
+    }
+}
+
 impl Engine {
     pub fn new(program: Program, weights: Weights, numeric: Numeric) -> Result<Self, String> {
         let mut floats = HashMap::new();
@@ -176,6 +233,14 @@ impl Engine {
                 Op::Dconv { weight, .. } => vec![format!("{weight}.weight")],
                 Op::DeltaStep { a_log, dt_bias, .. } => vec![a_log.clone(), dt_bias.clone()],
                 Op::AddWeight { weight, .. } | Op::MulWeight { weight, .. } => vec![weight.clone()],
+                Op::HyperMix { norm, .. } => vec![format!("{norm}.weight")],
+                Op::Ple { prefix, .. } => vec![
+                    format!("{prefix}.norm_key.weight"),
+                    format!("{prefix}.norm_query.weight"),
+                    format!("{prefix}.norm_conv.weight"),
+                    format!("{prefix}.conv1d.weight"),
+                ],
+                Op::QsaIndex { q_norm, k_norm, .. } => vec![format!("{q_norm}.weight"), format!("{k_norm}.weight")],
                 _ => vec![],
             };
             for name in names {
@@ -185,6 +250,52 @@ impl Engine {
                     values.iter_mut().for_each(|v| *v -= 1.0);
                 }
                 floats.insert(name.clone(), values);
+            }
+        }
+        let mut ple = Vec::new();
+        for inst in program.ops.iter().chain(program.draft.iter().flat_map(|d| d.ops.iter())) {
+            if let Op::Ple { prefix, slot, ngram_size, heads, hidden, hc_count, kernel, dilation, eos, .. } = &inst.op {
+                if *slot != ple.len() {
+                    return Err(format!("the n-gram embedding slots are out of order: {slot} after {}", ple.len()));
+                }
+                let meta = format!("{prefix}.ple_embedding");
+                let multipliers = weights.ints(&format!("{meta}.layer_multipliers"))?;
+                let offsets = weights.ints(&format!("{meta}.ngram_heads_offsets"))?;
+                let sizes = weights.ints(&format!("{meta}.ngram_heads_vocab_sizes"))?;
+                if multipliers.len() != *ngram_size || offsets.len() != *heads || sizes.len() != *heads {
+                    return Err(format!("{prefix}: the n-gram hash metadata does not match the config"));
+                }
+                // The shards under one base name: the padded split, or one table per head.
+                let mut shard_names = Vec::new();
+                for base in [format!("{meta}.ngram_embedding.shards."), format!("{meta}.ngram_embedding.")] {
+                    for k in 0.. {
+                        if weights.shape(&format!("{base}{k}.weight")).is_none() {
+                            break;
+                        }
+                        shard_names.push(format!("{base}{k}"));
+                    }
+                    if !shard_names.is_empty() {
+                        break;
+                    }
+                }
+                if shard_names.is_empty() {
+                    return Err(format!("{prefix}: the n-gram embedding has no table shards"));
+                }
+                let shard_rows: Vec<usize> = shard_names.iter().map(|name| weights.shape(&format!("{name}.weight")).map(|s| s[0]).unwrap_or(0)).collect();
+                let mut shard_offsets = vec![0usize];
+                shard_offsets.extend(shard_rows.iter().scan(0usize, |total, rows| { *total += rows; Some(*total) }));
+                let scale = weights.floats(&format!("{meta}.ngram_embedding.weight_scale"))?.first().copied().unwrap_or(1.0);
+                let conv = vec![0f32; (*kernel - 1) * *dilation * *hc_count * *hidden];
+                ple.push(PleState { multipliers, offsets, sizes, scale, shard_names, shard_offsets, eos: *eos as i64, history: vec![*eos as i64; *ngram_size - 1], conv });
+            }
+        }
+        let mut qsa = Vec::new();
+        for inst in program.ops.iter() {
+            if let Op::QsaIndex { slot, .. } = &inst.op {
+                if *slot != qsa.len() {
+                    return Err(format!("the sparse-attention slots are out of order: {slot} after {}", qsa.len()));
+                }
+                qsa.push(QsaState { keys: Vec::new(), positions: Vec::new(), selected: Vec::new(), active: false });
             }
         }
         let buffers = program.buffers.iter().map(|len| vec![0f32; *len]).collect();
@@ -206,7 +317,7 @@ impl Engine {
             (0..rotary / 2).map(|i| 1.0 / program.local_rope_theta.unwrap_or(program.rope_theta).powf((2 * i) as f32 / rotary as f32)).collect(),
         ];
         let table_bits = if let Numeric::Block { table_bits, .. } = numeric { table_bits } else { None };
-        Ok(Self { program, weights, floats, buffers, kv, delta, conv, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
+        Ok(Self { program, weights, floats, buffers, kv, delta, conv, ple, qsa, position: 0, numeric, inverse_freq, saturated: 0, functions: Functions { table_bits }, rope_position: 0, draft_tokens: 0, rope_positions: [0; 3], mrope_section: None, rope_offset: 0, input: None })
     }
 
     /// Everything the recurrent layers remember, one slice per layer.
@@ -231,6 +342,16 @@ impl Engine {
         }
         for c in &mut self.conv {
             c.fill(0.0);
+        }
+        for p in &mut self.ple {
+            p.history.fill(p.eos);
+            p.conv.fill(0.0);
+        }
+        for q in &mut self.qsa {
+            q.keys.clear();
+            q.positions.clear();
+            q.selected.clear();
+            q.active = false;
         }
     }
 
@@ -337,10 +458,11 @@ impl Engine {
         self.draft_tokens = tokens;
     }
 
-    /// Copies the main model's final hidden state into the draft head's input.
+    /// Copies the main model's final hidden state — or, when the draft head reads another
+    /// buffer, that one — into the draft head's input.
     pub fn feed_draft_from_main(&mut self) {
         let Some(draft) = &self.program.draft else { return };
-        let (src, dst) = (self.program.final_hidden, draft.hidden_in);
+        let (src, dst) = (draft.source.unwrap_or(self.program.final_hidden), draft.hidden_in);
         let (x, y) = pair(&mut self.buffers, src, dst);
         y.copy_from_slice(x);
     }
@@ -512,11 +634,13 @@ impl Engine {
     /// row takes every third from the second and the column from the third, as far as
     /// their sections reach; time takes the rest.
     fn frequency_position(&self, i: usize) -> u64 {
-        match self.mrope_section {
-            Some([_, rows, _]) if i % 3 == 1 && i < 3 * rows => self.rope_positions[1],
-            Some([_, _, cols]) if i % 3 == 2 && i < 3 * cols => self.rope_positions[2],
-            _ => self.rope_positions[0],
-        }
+        frequency_position_in(i, self.mrope_section, &self.rope_positions)
+    }
+
+    /// The token selection the indexer at `slot` made for the latest step: the keys the
+    /// attention may read, once the selection binds.
+    pub fn qsa_selection(&self, slot: usize) -> Option<&[bool]> {
+        self.qsa.get(slot).filter(|q| q.active).map(|q| q.selected.as_slice())
     }
 
     fn run_op(&mut self, op: &Op, token: u32) -> Result<(), String> {
@@ -782,22 +906,394 @@ impl Engine {
                 }
                 self.quantize(*dst);
             }
-            Op::RmsGated { src, z, weight, block, dst } => {
+            Op::RmsGated { src, z, weight, block, gate, dst } => {
                 let w = self.floats[&format!("{weight}.weight")].clone();
-                let gate = self.buffers[*z].clone();
+                let zs = self.buffers[*z].clone();
                 let f = self.functions;
+                let sigmoid = matches!(gate, GateFn::Sigmoid);
                 let (x, y) = pair(&mut self.buffers, *src, *dst);
                 for (h, (xs, ys)) in x.chunks_exact(*block).zip(y.chunks_exact_mut(*block)).enumerate() {
                     let mean = xs.iter().map(|v| v * v).sum::<f32>() / *block as f32;
                     let inv = f.inv_sqrt(mean + EPS);
                     for i in 0..*block {
-                        ys[i] = w[i] * xs[i] * inv * f.silu(gate[h * block + i]);
+                        let g = zs[h * block + i];
+                        let activated = if sigmoid { f.sigmoid(g) } else { f.silu(g) };
+                        ys[i] = w[i] * xs[i] * inv * activated;
                     }
                 }
                 self.quantize(*dst);
             }
+            Op::StreamInit { src, dst, hc_count } => {
+                let emb = self.buffers[*src].clone();
+                let len = emb.len();
+                for s in 0..*hc_count {
+                    self.buffers[*dst][s * len..(s + 1) * len].copy_from_slice(&emb);
+                }
+            }
+            Op::HyperMix { src, norm, down, up, inject, hc_count, hidden, lowrank, mixed, gains } => {
+                self.run_hyper_mix(*src, norm, down, up, inject.as_deref(), *hc_count, *hidden, *lowrank, *mixed, *gains)?;
+            }
+            Op::HyperWrite { streams, branch, gains, hidden, dst, .. } => {
+                self.run_hyper_write(*streams, *branch, *gains, *hidden, *dst);
+            }
+            Op::StreamMatvec { matrix, src, dst, hc_count, hidden } => {
+                let m = self.weights.matrix(matrix)?;
+                let (x, y) = pair(&mut self.buffers, *src, *dst);
+                for s in 0..*hc_count {
+                    m.apply(&x[s * *hidden..(s + 1) * *hidden], &mut y[s * *hidden..(s + 1) * *hidden]);
+                }
+                self.quantize(*dst);
+            }
+            Op::StreamBroadcastAdd { embed, streams, hidden, dst } => {
+                let e = self.buffers[*embed].clone();
+                let (s, d) = pair(&mut self.buffers, *streams, *dst);
+                for (i, o) in d.iter_mut().enumerate() {
+                    *o = s[i] + e[i % *hidden];
+                }
+                self.quantize(*dst);
+            }
+            Op::Ple { .. } => {
+                self.run_ple(op, token)?;
+            }
+            Op::QsaIndex { .. } => {
+                self.run_qsa_index(op)?;
+            }
+            Op::QsaAttn { slot, query, head_dim, scale_dim, heads, kv_heads, softcap, index, dst } => {
+                let (slot, query, head_dim, scale_dim, heads, kv_heads, index, dst) = (*slot, *query, *head_dim, *scale_dim, *heads, *kv_heads, *index, *dst);
+                let softcap = *softcap;
+                let kv = &self.kv[slot];
+                let state = &self.qsa[index];
+                let tokens = kv.keys.len() / kv.width;
+                // The keys the indexer selected, or every causal key while it does not
+                // bind: the selection is the same arithmetic, over a smaller set.
+                let allowed: Vec<usize> = if state.active && state.selected.len() == tokens {
+                    (0..tokens).filter(|t| state.selected[*t]).collect()
+                } else {
+                    (0..tokens).collect()
+                };
+                let group = heads / kv_heads;
+                let scale = 1.0 / (scale_dim as f32).sqrt();
+                let q = &self.buffers[query];
+                let f = self.functions;
+                let results: Vec<Vec<f32>> = (0..heads)
+                    .into_par_iter()
+                    .map(|h| {
+                        let kv_head = h / group;
+                        let qh = &q[h * head_dim..(h + 1) * head_dim];
+                        let scores: Vec<f32> = allowed
+                            .iter()
+                            .map(|&t| {
+                                let key = &kv.keys[t * kv.width + kv_head * head_dim..t * kv.width + (kv_head + 1) * head_dim];
+                                let mut s = qh.iter().zip(key).map(|(a, b)| a * b).sum::<f32>() * scale;
+                                if let Some(cap) = softcap {
+                                    s = f.tanh(s / cap) * cap;
+                                }
+                                s
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<f32> = scores.iter().map(|s| f.exp(*s - top)).collect();
+                        let sum: f32 = weights.iter().sum();
+                        let inverse = f.reciprocal(sum);
+                        let mut out = vec![0f32; head_dim];
+                        for (t, w) in allowed.iter().zip(&weights) {
+                            let p = *w * inverse;
+                            let value = &kv.values[t * kv.width + kv_head * head_dim..t * kv.width + (kv_head + 1) * head_dim];
+                            out.iter_mut().zip(value).for_each(|(o, v)| *o += p * v);
+                        }
+                        out
+                    })
+                    .collect();
+                for (h, r) in results.iter().enumerate() {
+                    self.buffers[dst][h * head_dim..(h + 1) * head_dim].copy_from_slice(r);
+                }
+                self.quantize(dst);
+            }
         }
         Ok(())
+    }
+
+    /// Qwen Sparse Attention's indexer for one step: project, normalize and rotate the
+    /// queries, cache the raw key, pool the completed blocks of the key history, and keep
+    /// the top blocks by the summed positive head scores, widened to tokens and joined
+    /// with the incomplete tail. While the history holds no more complete blocks than the
+    /// budget, the selection does not bind and the attention reads every causal key.
+    fn run_qsa_index(&mut self, op: &Op) -> Result<(), String> {
+        let Op::QsaIndex { prefix, src, slot, heads, head_dim, ratio, topk, q_norm, k_norm } = op else { unreachable!() };
+        let (src, slot, heads, head_dim, ratio, topk) = (*src, *slot, *heads, *head_dim, *ratio, *topk);
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+
+        // The projection: query heads, then the one key head, cached raw.
+        let m = self.weights.matrix(&format!("{prefix}.index_qk_proj"))?;
+        let qk = {
+            let x = &self.buffers[src];
+            let mut v = vec![0f32; (heads + 1) * head_dim];
+            m.apply(x, &mut v);
+            v
+        };
+        {
+            let state = &mut self.qsa[slot];
+            state.keys.extend_from_slice(&qk[heads * head_dim..]);
+            state.positions.push(self.rope_positions);
+        }
+
+        // The queries: each head normalized, then rotated at the token's position.
+        let qw = self.floats[&format!("{q_norm}.weight")].clone();
+        let mut queries = vec![vec![0f32; head_dim]; heads];
+        for h in 0..heads {
+            let raw = &qk[h * head_dim..(h + 1) * head_dim];
+            let mean = raw.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            queries[h] = raw.iter().zip(&qw).map(|(r, w)| r * inv * (1.0 + w)).collect();
+            rotate_at(&mut queries[h], &self.inverse_freq[0], self.mrope_section, self.rope_positions);
+        }
+
+        let state = &mut self.qsa[slot];
+        let tokens = state.keys.len() / head_dim;
+        let complete = tokens / ratio;
+        if complete <= topk {
+            // No more complete blocks than the budget: every key is read, the selection
+            // does not bind.
+            state.active = false;
+            return Ok(());
+        }
+
+        // The pooled keys: each complete block's mean, normalized and rotated at its
+        // first token's position, scored against every query head.
+        let kw = self.floats[&format!("{k_norm}.weight")].clone();
+        let mut scores = vec![0f32; complete];
+        for b in 0..complete {
+            let mut pooled = vec![0f32; head_dim];
+            for r in 0..ratio {
+                let key = &state.keys[(b * ratio + r) * head_dim..(b * ratio + r + 1) * head_dim];
+                for (p, &k) in pooled.iter_mut().zip(key) {
+                    *p += k;
+                }
+            }
+            pooled.iter_mut().for_each(|v| *v /= ratio as f32);
+            let mean = pooled.iter().map(|v| v * v).sum::<f32>() / head_dim as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            let normalized: Vec<f32> = pooled.iter().zip(&kw).map(|(p, w)| p * inv * (1.0 + w)).collect();
+            pooled = normalized;
+            rotate_at(&mut pooled, &self.inverse_freq[0], self.mrope_section, state.positions[b * ratio]);
+            for h in 0..heads {
+                let dot: f32 = queries[h].iter().zip(&pooled).map(|(a, b)| a * b).sum();
+                scores[b] += dot.max(0.0);
+            }
+        }
+        scores.iter_mut().for_each(|v| *v /= (head_dim as f32).sqrt());
+
+        // The top blocks — ties to the lower index — widened to their tokens, and the
+        // incomplete tail after them.
+        let mut order: Vec<usize> = (0..complete).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+        let mut selected = vec![false; tokens];
+        for b in order.iter().take(topk) {
+            for r in 0..ratio {
+                selected[b * ratio + r] = true;
+            }
+        }
+        for t in complete * ratio..tokens {
+            selected[t] = true;
+        }
+        state.selected = selected;
+        state.active = true;
+        Ok(())
+    }
+
+    /// Qwen4's per-layer n-gram embedding: hash the token history into one row per head
+    /// of the sharded table, project the joined rows into keys and values, gate the values
+    /// per residual stream, convolve them with a dilated depthwise convolution, and hand
+    /// back the gated values plus the convolution's output.
+    fn run_ple(&mut self, op: &Op, token: u32) -> Result<(), String> {
+        let Op::Ple { prefix, src, dst, slot, ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation, .. } = op else { unreachable!() };
+        let (src, dst, slot) = (*src, *dst, *slot);
+        let (ngram_size, heads, embed_dim, hidden, hc_count, kernel, dilation) = (*ngram_size, *heads, *embed_dim, *hidden, *hc_count, *kernel, *dilation);
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+
+        // The token history with the current token, and its shifted views: a shift fills
+        // with the end-of-sequence token before the segment the token belongs to — the
+        // segment starts after the last end-of-sequence token strictly before it.
+        let mut history = self.ple[slot].history.clone();
+        let eos = self.ple[slot].eos;
+        history.push(token as i64);
+        let mut shifted = vec![vec![eos; history.len()]; ngram_size];
+        for s in 0..ngram_size {
+            let mut segment_start = 0i64;
+            for (p, &t) in history.iter().enumerate() {
+                let source = p as i64 - s as i64;
+                if source >= 0 && p as i64 - segment_start >= s as i64 {
+                    shifted[s][p] = history[source as usize];
+                }
+                if t == eos {
+                    segment_start = p as i64 + 1;
+                }
+            }
+        }
+
+        // One row per head: the hash of the last `ngram` tokens, within the head's slice
+        // of the joined table, read from the shard that holds it.
+        let dim = embed_dim / heads;
+        let mut emb = vec![0f32; embed_dim];
+        let per_ngram = heads / (ngram_size - 1);
+        let last = history.len() - 1;
+        {
+            let state = &self.ple[slot];
+            for ngram in 2..=ngram_size {
+                let start = (ngram - 2) * per_ngram;
+                let mut mixed = shifted[0][last] * state.multipliers[0];
+                for p in 1..ngram {
+                    mixed ^= shifted[p][last] * state.multipliers[p];
+                }
+                for j in 0..per_ngram {
+                    let h = start + j;
+                    let row = mixed % state.sizes[h] + state.offsets[h];
+                    let shard = state.shard_offsets.partition_point(|&start| start <= row as usize) - 1;
+                    let m = self.weights.matrix(&state.shard_names[shard])?;
+                    let values = m.row(row as usize - state.shard_offsets[shard], dim)?;
+                    emb[h * dim..(h + 1) * dim].copy_from_slice(&values.iter().map(|v| v * state.scale).collect::<Vec<_>>());
+                }
+            }
+        }
+
+        // The grouped norm the keys and the streams take, with the weights centred at one.
+        let normed = |x: &[f32], w: &[f32]| -> Vec<f32> {
+            let mut out = vec![0f32; x.len()];
+            for (g, chunk) in x.chunks_exact(hidden).enumerate() {
+                let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+                let inv = f.inv_sqrt(mean + eps);
+                for (j, (o, &c)) in out[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                    *o = c * inv * (1.0 + w[g * hidden + j]);
+                }
+            }
+            out
+        };
+        let keys = {
+            let m = self.weights.matrix(&format!("{prefix}.key_proj"))?;
+            let mut v = vec![0f32; hc_count * hidden];
+            m.apply(&emb, &mut v);
+            v
+        };
+        let keys = normed(&keys, &self.floats[&format!("{prefix}.norm_key.weight")]);
+        let queries = {
+            let streams = self.buffers[src].clone();
+            normed(&streams, &self.floats[&format!("{prefix}.norm_query.weight")])
+        };
+        let values = {
+            let m = self.weights.matrix(&format!("{prefix}.value_proj"))?;
+            let mut v = vec![0f32; hidden];
+            m.apply(&emb, &mut v);
+            v
+        };
+
+        // Each stream gates the values with a signed root of its keys' dot with the
+        // residual stream it reads.
+        let mut gated = vec![0f32; hc_count * hidden];
+        for s in 0..hc_count {
+            let dot: f32 = keys[s * hidden..(s + 1) * hidden].iter().zip(&queries[s * hidden..(s + 1) * hidden]).map(|(a, b)| a * b).sum();
+            let g = dot / (hidden as f32).sqrt();
+            let g = g.signum() * g.abs().max(1e-6).sqrt();
+            let sigmoid = f.sigmoid(g);
+            for j in 0..hidden {
+                gated[s * hidden + j] = sigmoid * values[j];
+            }
+        }
+        let normed = normed(&gated, &self.floats[&format!("{prefix}.norm_conv.weight")]);
+
+        // The dilated depthwise convolution over the state and this token's values, and
+        // the state that carries the next token's.
+        let channels = hc_count * hidden;
+        let state_rows = (kernel - 1) * dilation;
+        let w = &self.floats[&format!("{prefix}.conv1d.weight")];
+        let mut out = vec![0f32; channels];
+        let state = &mut self.ple[slot];
+        for c in 0..channels {
+            let mut acc = 0f32;
+            for i in 0..kernel {
+                let row = i * dilation;
+                let v = if row < state_rows { state.conv[row * channels + c] } else { normed[row - state_rows] };
+                acc += v * w[c * kernel + i];
+            }
+            out[c] = f.silu(acc);
+        }
+        state.conv.copy_within(channels.., 0);
+        state.conv[(state_rows - 1) * channels..].copy_from_slice(&normed);
+        state.history = history[history.len() - (ngram_size - 1)..].to_vec();
+
+        let added: Vec<f32> = gated.iter().zip(&out).map(|(a, b)| a + b).collect();
+        self.buffers[dst].copy_from_slice(&added);
+        self.quantize(dst);
+        Ok(())
+    }
+
+    /// Qwen4's gated-residual mixture: a grouped RMS norm of the streams, a low-rank
+    /// sigmoid gate, and the mean over streams of the gated streams; with `inject`, the
+    /// per-stream gains a sub-block's output is written back with.
+    #[allow(clippy::too_many_arguments)]
+    fn run_hyper_mix(&mut self, src: usize, norm: &str, down: &str, up: &str, inject: Option<&str>, hc_count: usize, hidden: usize, lowrank: usize, mixed: usize, gains: Option<usize>) -> Result<(), String> {
+        let f = self.functions;
+        let eps = self.program.rms_epsilon as f32;
+        let streams = self.buffers[src].clone();
+        let w = self.floats[&format!("{norm}.weight")].clone();
+        let mut normed = vec![0f32; streams.len()];
+        for (g, chunk) in streams.chunks_exact(hidden).enumerate() {
+            let mean = chunk.iter().map(|v| v * v).sum::<f32>() / hidden as f32;
+            let inv = f.inv_sqrt(mean + eps);
+            for (j, (o, &c)) in normed[g * hidden..(g + 1) * hidden].iter_mut().zip(chunk).enumerate() {
+                *o = c * inv * (1.0 + w[g * hidden + j]);
+            }
+        }
+        let mix_low = {
+            let m = self.weights.matrix(down)?;
+            let mut v = vec![0f32; lowrank];
+            m.apply(&normed, &mut v);
+            v.iter_mut().for_each(|x| *x = f.silu(*x / hc_count as f32));
+            v
+        };
+        let mix = {
+            let m = self.weights.matrix(up)?;
+            let mut v = vec![0f32; streams.len()];
+            m.apply(&mix_low, &mut v);
+            v.iter_mut().for_each(|x| *x = f.sigmoid(*x));
+            v
+        };
+        let mut out = vec![0f32; hidden];
+        for s in 0..hc_count {
+            for j in 0..hidden {
+                out[j] += mix[s * hidden + j] * normed[s * hidden + j];
+            }
+        }
+        out.iter_mut().for_each(|v| *v /= hc_count as f32);
+        self.buffers[mixed].copy_from_slice(&out);
+        self.quantize(mixed);
+        if let (Some(inject_name), Some(gains_dst)) = (inject, gains) {
+            let inj = {
+                let m = self.weights.matrix(inject_name)?;
+                let mut v = vec![0f32; hc_count];
+                m.apply(&normed, &mut v);
+                v
+            };
+            let mut g = vec![0f32; hc_count];
+            for (s, x) in g.iter_mut().zip(&inj) {
+                *s = 2.0 * f.sigmoid(*x / hc_count as f32);
+            }
+            self.buffers[gains_dst].copy_from_slice(&g);
+            self.quantize(gains_dst);
+        }
+        Ok(())
+    }
+
+    /// Write a sub-block's output back into the streams: each stream gains `gains[s] · branch`.
+    fn run_hyper_write(&mut self, streams: usize, branch: usize, gains: usize, hidden: usize, dst: usize) {
+        let (s, b, g) = (&self.buffers[streams], &self.buffers[branch], &self.buffers[gains]);
+        let mut out = vec![0f32; s.len()];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = s[i] + g[i / hidden] * b[i % hidden];
+        }
+        self.buffers[dst].copy_from_slice(&out);
+        self.quantize(dst);
     }
 
     #[allow(clippy::too_many_arguments)]

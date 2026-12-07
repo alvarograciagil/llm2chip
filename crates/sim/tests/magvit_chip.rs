@@ -125,7 +125,7 @@ fn magvit_s_decoder_in_the_die_arithmetic_draws_the_floating_point_picture() {
     std::fs::create_dir_all(&dir).unwrap();
     make_toy(&dir);
     let grid = 4;
-    let codes: Vec<u32> = (0..grid * grid).map(|i| (i as u32 * 2_654_435_761) >> 19).collect();
+    let codes: Vec<u32> = (0..grid * grid).map(|i| (i as u32).wrapping_mul(2_654_435_761) >> 19).collect();
     let float = Magvit::open(&dir).unwrap().decode(&codes).unwrap();
     let base = die_config();
     let die = netlist::DieConfig { reg_bits: 12, index_bits: 16, cell: netlist::CellConfig { weight_bits: 16, accumulator_bits: 40, ..base.cell }, ..base };

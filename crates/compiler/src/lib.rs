@@ -41,7 +41,10 @@ pub enum Op {
     Sigmoid { src: Buf, dst: Buf },
     Dconv { slot: usize, weight: String, src: Buf, dst: Buf },
     DeltaStep { slot: usize, mixed: Buf, a: Buf, b: Buf, a_log: String, dt_bias: String, key_dim: usize, key_heads: usize, value_dim: usize, value_heads: usize, dst: Buf },
-    RmsGated { src: Buf, z: Buf, weight: String, block: usize, dst: Buf },
+    /// A gated norm: the vector is normalized and multiplied by its weight and by an
+    /// activation of `z`. Qwen3.5's gated norm applies SiLU; Qwen4's applies whatever
+    /// its `output_gate_type` says, which is the sigmoid.
+    RmsGated { src: Buf, z: Buf, weight: String, block: usize, gate: GateFn, dst: Buf },
     Concat { a: Buf, b: Buf, dst: Buf },
     /// Copies the part of `src` starting at `from` that fits `dst`.
     Slice { src: Buf, from: usize, dst: Buf },
@@ -67,6 +70,60 @@ pub enum Op {
     /// each of `groups` groups of channels, the sum of its values and of their squares over
     /// `count` values. `(x − mean) · rsqrt(var + eps) · w + b`, `w` and `b` per channel.
     GroupNorm { src: Buf, sums: Buf, squares: Buf, count: usize, weight: String, groups: usize, dst: Buf },
+    /// Qwen4's gated residual streams: the token embedding, tiled into `hc_count`
+    /// streams of `hidden`, each starting as the embedding.
+    StreamInit { src: Buf, dst: Buf, hc_count: usize },
+    /// Read the streams into the vector a sub-block sees: a grouped RMS norm over the
+    /// streams, a low-rank sigmoid gate, and the mean over streams of the gated streams.
+    /// With `inject`, also the per-stream gains its output is written back with.
+    HyperMix { src: Buf, norm: String, down: String, up: String, inject: Option<String>, hc_count: usize, hidden: usize, lowrank: usize, mixed: Buf, gains: Option<Buf> },
+    /// Write a sub-block's output back into the streams: each stream gains `gains[s] · branch`.
+    HyperWrite { streams: Buf, branch: Buf, gains: Buf, hc_count: usize, hidden: usize, dst: Buf },
+    /// A `[hidden, hidden]` matrix applied to each of the `hc_count` streams of `src` in
+    /// turn, one after another, into `dst`: Qwen4's MTP head projects every residual
+    /// stream with the same weights.
+    StreamMatvec { matrix: String, src: Buf, dst: Buf, hc_count: usize, hidden: usize },
+    /// Adds a vector of length `hidden` to every stream block of `streams`: the MTP head's
+    /// embedding projection, broadcast over the residual streams it joins.
+    StreamBroadcastAdd { embed: Buf, streams: Buf, hidden: usize, dst: Buf },
+    /// Qwen4's per-layer n-gram embedding: the last `ngram_size` tokens are hashed into
+    /// one row per head of a sharded table, the joined rows become keys and values, the
+    /// values are gated per residual stream, and a dilated depthwise convolution of them
+    /// is added to the streams. `slot` picks the engine's state for the token history and
+    /// the convolution.
+    Ple {
+        prefix: String,
+        src: Buf,
+        dst: Buf,
+        slot: usize,
+        ngram_size: usize,
+        heads: usize,
+        embed_dim: usize,
+        hidden: usize,
+        hc_count: usize,
+        kernel: usize,
+        dilation: usize,
+        eos: u32,
+    },
+    /// Qwen Sparse Attention's indexer, one full-attention layer: project the vector the
+    /// attention reads into query heads and one key head, normalize and rotate the
+    /// queries, cache the raw key, pool the completed blocks of the key history into one
+    /// key each, and select the top `topk` blocks by the summed positive head scores.
+    /// `slot` picks the engine's state, which the layer's `QsaAttn` reads.
+    QsaIndex {
+        prefix: String,
+        src: Buf,
+        slot: usize,
+        heads: usize,
+        head_dim: usize,
+        ratio: usize,
+        topk: usize,
+        q_norm: String,
+        k_norm: String,
+    },
+    /// Attention like `AttnSum`, but over the tokens the indexer at `index` selected for
+    /// this step — every causal key while the selection does not bind.
+    QsaAttn { slot: usize, query: Buf, head_dim: usize, scale_dim: usize, heads: usize, kv_heads: usize, softcap: Option<f32>, index: usize, dst: Buf },
 }
 
 impl Op {
@@ -90,6 +147,14 @@ impl Op {
             // A store keeps its other rows: writing one also reads it.
             Op::StoreRow { src, store } => (vec![*src, *store], vec![*store]),
             Op::GroupNorm { src, sums, squares, dst, .. } => (vec![*src, *sums, *squares], vec![*dst]),
+            Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
+            Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
+            Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
+            Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
+            Op::QsaIndex { src, .. } => (vec![*src], vec![]),
+            Op::QsaAttn { query, dst, .. } => (vec![*query], vec![*dst]),
         }
     }
 }
@@ -188,6 +253,10 @@ pub struct DraftProgram {
     pub logits_from: usize,
     pub logits: Buf,
     pub kv_slot: usize,
+    /// The main program's buffer the draft head's input is copied from, when it is not the
+    /// final hidden state: Qwen4's draft head reads the residual streams, not the mixed
+    /// vector the head sees.
+    pub source: Option<Buf>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -361,6 +430,15 @@ struct Shape {
     moe: Option<MoeShape>,
 }
 
+/// The activation a gated norm applies to its gate vector.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub enum GateFn {
+    /// `x · sigmoid(x)`.
+    Silu,
+    /// `sigmoid(x)`, which Qwen4's `output_gate_type` asks for.
+    Sigmoid,
+}
+
 #[derive(Clone, Copy)]
 struct MoeShape {
     experts: usize,
@@ -369,10 +447,47 @@ struct MoeShape {
     shared_intermediate: usize,
 }
 
-fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf) -> Buf {
+/// Qwen4's per-layer n-gram embedding, as the config gives it.
+#[derive(Clone, Copy)]
+struct PleShape {
+    ngram_size: usize,
+    heads: usize,
+    embed_dim: usize,
+    kernel: usize,
+    eos: Option<u64>,
+}
+
+/// Qwen Sparse Attention's indexer, for one full-attention layer: the `slot` numbers the
+/// engine's state, the rest come from the config.
+#[derive(Clone, Copy)]
+struct QsaShape {
+    slot: usize,
+    heads: usize,
+    head_dim: usize,
+    ratio: usize,
+    topk: usize,
+}
+
+fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf, qsa: Option<QsaShape>) -> Buf {
     let p = |n: &str| format!("{prefix}.self_attn.{n}");
     let query_len = s.heads * s.head_dim;
     let kv_len = s.kv_heads * s.head_dim;
+    // Qwen4's sparse attention: the indexer picks the keys from the same vector the
+    // attention reads, before the key-value cache takes this token's key.
+    if let Some(q) = qsa {
+        let indexer = format!("{prefix}.self_attn.indexer");
+        e.op("Sparse attention index", Op::QsaIndex {
+            prefix: indexer.clone(),
+            src: normed,
+            slot: q.slot,
+            heads: q.heads,
+            head_dim: q.head_dim,
+            ratio: q.ratio,
+            topk: q.topk,
+            q_norm: format!("{indexer}.q_layernorm"),
+            k_norm: format!("{indexer}.k_layernorm"),
+        });
+    }
     let qg = e.matvec("Q projection", p("q_proj"), normed, query_len * 2);
     let k = e.matvec("K projection", p("k_proj"), normed, kv_len);
     let v = e.matvec("V projection", p("v_proj"), normed, kv_len);
@@ -387,7 +502,10 @@ fn emit_attention(e: &mut Emit, s: &Shape, prefix: &str, normed: Buf) -> Buf {
     e.program.kv_slots.push(KvShape { head_dim: s.head_dim, heads: s.kv_heads });
     e.op("Store in the KV cache", Op::KvAppend { slot, key, value: v, window: None });
     let attn = e.buf(query_len);
-    e.op("Attention", Op::AttnSum { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, window: None, softcap: None, dst: attn });
+    match qsa {
+        Some(q) => e.op("Sparse attention", Op::QsaAttn { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, softcap: None, index: q.slot, dst: attn }),
+        None => e.op("Attention", Op::AttnSum { slot, query, head_dim: s.head_dim, scale_dim: s.head_dim, heads: s.heads, kv_heads: s.kv_heads, window: None, softcap: None, dst: attn }),
+    }
     let gate_on = e.buf(query_len);
     e.op("Gate sigmoid", Op::Sigmoid { src: gate, dst: gate_on });
     let gated = e.buf(query_len);
@@ -425,7 +543,7 @@ fn emit_layer_tail(e: &mut Emit, s: &Shape, prefix: &str, x: Buf, mixed: Buf) ->
 }
 
 /// The checkpoints `compile_model` can turn into a program, by `model_type`.
-pub const SIMULATED_FAMILIES: [&str; 13] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
+pub const SIMULATED_FAMILIES: [&str; 19] = ["qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text", "llama", "mistral", "qwen2", "qwen3", "gemma", "gemma2", "gemma3_text", "deepseek_v3", "janus"];
 
 /// Compiles any supported checkpoint from its `config.json`.
 pub fn compile_model(config: &str) -> Result<Program, String> {
@@ -435,6 +553,8 @@ pub fn compile_model(config: &str) -> Result<Program, String> {
     }
     match value.get("model_type").and_then(Value::as_str) {
         Some("qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text") => compile_qwen3_5(config),
+        // `qwen4_exp` is the experimental port's name for the same architecture.
+        Some("qwen4" | "qwen4_text" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text") => compile_qwen4(config),
         Some("llama" | "mistral" | "qwen2" | "qwen3" | "gemma" | "gemma2" | "gemma3_text") => compile_llama(&value),
         Some("deepseek_v3") => compile_deepseek(&value),
         // Janus writes text and images with the Llama in its text configuration, and draws
@@ -866,7 +986,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
 
         let normed = e.norm("Normalize input", x, p("input_layernorm"), hidden, hidden);
         let mixed = match kind.as_str() {
-            "full_attention" => emit_attention(&mut e, &shape, &prefix, normed),
+            "full_attention" => emit_attention(&mut e, &shape, &prefix, normed, None),
             "linear_attention" => {
                 let key_len = key_heads * key_dim;
                 let value_len = value_heads * value_dim;
@@ -888,7 +1008,7 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
                     Op::DeltaStep { slot, mixed: silu, a, b, a_log: p("linear_attn.A_log"), dt_bias: p("linear_attn.dt_bias"), key_dim, key_heads, value_dim, value_heads, dst: out },
                 );
                 let gated = e.buf(value_len);
-                e.op("Gated norm", Op::RmsGated { src: out, z, weight: p("linear_attn.norm"), block: value_dim, dst: gated });
+                e.op("Gated norm", Op::RmsGated { src: out, z, weight: p("linear_attn.norm"), block: value_dim, gate: GateFn::Silu, dst: gated });
                 e.matvec("Output projection", p("linear_attn.out_proj"), gated, hidden)
             }
             other => return Err(format!("unknown layer type: {other:?}")),
@@ -916,13 +1036,319 @@ pub fn compile_qwen3_5(config: &str) -> Result<Program, String> {
         let kv_slot = e.program.kv_slots.len();
         let prefix = "mtp.layers.0";
         let normed = e.norm("Normalize input", mixed_in, format!("{prefix}.input_layernorm"), hidden, hidden);
-        let attention = emit_attention(&mut e, &shape, prefix, normed);
+        let attention = emit_attention(&mut e, &shape, prefix, normed, None);
         let output = emit_layer_tail(&mut e, &shape, prefix, mixed_in, attention);
         let logits_from = e.program.ops.len();
         let hidden_out = e.norm("Final norm", output, "mtp.norm".into(), hidden, hidden);
         let logits = e.matvec("Vocabulary output", "lm_head".into(), hidden_out, vocab);
         let ops = std::mem::replace(&mut e.program.ops, main_ops);
-        e.program.draft = Some(DraftProgram { ops, hidden_in, hidden_out, logits_from, logits, kv_slot });
+        e.program.draft = Some(DraftProgram { ops, hidden_in, hidden_out, logits_from, logits, kv_slot, source: None });
+    }
+    Ok(e.program)
+}
+
+/// Compiles a Qwen4 text model. The body is Qwen3.5's — Gated DeltaNet, full attention
+/// with an output gate, a mixture of experts — wrapped in Qwen4's gated residual streams:
+/// the embedding is tiled into `hc_count` streams, each sub-block reads a low-rank gated
+/// mixture of them and writes its output back, and a final mixer combines the streams for
+/// the head. There is no norm after the streams.
+///
+/// The Qwen Sparse Attention indexer is compiled: full-attention layers select the top
+/// blocks of their key history by score and attend over them, joining the incomplete
+/// tail, exactly while the selection does not bind (the history holds no more complete
+/// blocks than the budget) does the attention read every causal key. The per-layer n-gram
+/// embedding is compiled too: it hashes the token history into rows of its sharded table
+/// and adds a gated, convolved branch to the streams. The MTP draft head is compiled as
+/// well: it fuses the next token's embedding with the residual streams, runs one attention
+/// layer inside the streams, and shares the vocabulary head — its attention reads every
+/// cached key, exact while the draft's own history stays under the budget, as speculation
+/// keeps it.
+pub fn compile_qwen4(config: &str) -> Result<Program, String> {
+    let config: Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
+    let text = config.get("text_config").unwrap_or(&config);
+    let hidden = dim(text, "hidden_size")?;
+    let vocab = dim(text, "vocab_size")?;
+    let head_dim = dim(text, "head_dim")?;
+    let key_heads = dim(text, "linear_num_key_heads")?;
+    let key_dim = dim(text, "linear_key_head_dim")?;
+    let value_heads = dim(text, "linear_num_value_heads")?;
+    let value_dim = dim(text, "linear_value_head_dim")?;
+    let kernel = dim(text, "linear_conv_kernel_dim")?;
+    let rope_factor = text.get("partial_rotary_factor").and_then(Value::as_f64).unwrap_or(0.25);
+    let rope_theta = text.get("rope_parameters").and_then(|r| r.get("rope_theta")).and_then(Value::as_f64).unwrap_or(1e7) as f32;
+    let hc_count = text.get("hc_count").and_then(Value::as_u64).unwrap_or(4) as usize;
+    let hc_lowrank = text.get("hc_lowrank").and_then(Value::as_u64).unwrap_or(256) as usize;
+    let layer_types: Vec<String> = match text.get("layer_types").and_then(Value::as_array) {
+        Some(list) => list.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        None => {
+            let interval = dim(text, "full_attention_interval")?;
+            (1..=dim(text, "num_hidden_layers")?).map(|i| if i % interval == 0 { "full_attention".to_string() } else { "linear_attention".to_string() }).collect()
+        }
+    };
+    let moe = if text.get("num_experts").is_some() {
+        Some(MoeShape {
+            experts: dim(text, "num_experts")?,
+            top_k: dim(text, "num_experts_per_tok")?,
+            intermediate: dim(text, "moe_intermediate_size")?,
+            shared_intermediate: dim(text, "shared_expert_intermediate_size")?,
+        })
+    } else {
+        None
+    };
+    let shape = Shape {
+        hidden,
+        intermediate: if moe.is_some() { 0 } else { dim(text, "intermediate_size")? },
+        heads: dim(text, "num_attention_heads")?,
+        kv_heads: dim(text, "num_key_value_heads")?,
+        head_dim,
+        rotary: (head_dim as f64 * rope_factor) as usize,
+        moe,
+    };
+
+    // The per-layer n-gram embedding: `ple_layer_ids` are one-indexed, as in the config.
+    let ple_ids: Vec<u64> = text
+        .get("ple_layer_ids")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(Value::as_u64).collect())
+        .unwrap_or_default();
+    let ple = if ple_ids.is_empty() {
+        None
+    } else {
+        let ngram_size = dim(text, "ngram_size")?;
+        let shape = PleShape {
+            ngram_size,
+            heads: (ngram_size - 1) * dim(text, "heads_per_ngram")?,
+            embed_dim: dim(text, "ple_embed_dim")?,
+            kernel: dim(text, "ple_conv_kernel_size")?,
+            eos: match text.get("eos_token_id") {
+                Some(Value::Number(n)) => n.as_u64(),
+                Some(Value::Array(list)) => list.first().and_then(Value::as_u64),
+                _ => None,
+            },
+        };
+        if shape.eos.is_none() {
+            return Err("“eos_token_id” is missing from the config, which the n-gram embedding needs".into());
+        }
+        Some(shape)
+    };
+    let mut ple_slot = 0;
+    // Qwen Sparse Attention's indexer: when the config gives it, the full-attention layers
+    // select their keys by score instead of reading every cached one.
+    let qsa_dims = match (
+        text.get("indexer_n_heads").and_then(Value::as_u64),
+        text.get("indexer_head_dim").and_then(Value::as_u64),
+        text.get("indexer_budget").and_then(Value::as_u64),
+        text.get("indexer_compress_ratio").and_then(Value::as_u64),
+    ) {
+        (Some(heads), Some(head_dim), Some(budget), Some(ratio)) if ratio > 0 && budget >= ratio => {
+            Some((heads as usize, head_dim as usize, ratio as usize, (budget as usize) / (ratio as usize)))
+        }
+        _ => None,
+    };
+    let mut qsa_slot = 0;
+    // The gated norm of the delta rule applies Qwen4's `output_gate_type`: its sigmoid,
+    // or SiLU like Qwen3.5's when the config says anything else.
+    let gate_fn = if text.get("output_gate_type").and_then(Value::as_str) == Some("sigmoid") { GateFn::Sigmoid } else { GateFn::Silu };
+    let streams = hc_count * hidden;
+    let mut e = Emit { program: empty_program("qwen4", vocab, hidden, layer_types.len(), rope_theta), layer: None, norm_offset: 1.0 };
+    let x = e.buf(hidden);
+    e.op("Read embedding", Op::EmbRead { table: "model.embed_tokens".into(), dst: x });
+    let mut s = e.buf(streams);
+    e.op("Tile embedding into streams", Op::StreamInit { src: x, dst: s, hc_count });
+
+    for (i, kind) in layer_types.iter().enumerate() {
+        e.layer = Some(i as u32);
+        let prefix = format!("model.layers.{i}");
+        let hc = |n: &str| format!("{prefix}.{n}_hyper_connection");
+        // The n-gram embedding reads the streams whole and adds to them, before the
+        // attention's hyper-connection reads the result.
+        if let (Some(p), true) = (&ple, ple_ids.contains(&((i + 1) as u64))) {
+            let branch = e.buf(streams);
+            e.op("N-gram embedding", Op::Ple {
+                prefix: format!("{prefix}.ple"),
+                src: s,
+                dst: branch,
+                slot: ple_slot,
+                ngram_size: p.ngram_size,
+                heads: p.heads,
+                embed_dim: p.embed_dim,
+                hidden,
+                hc_count,
+                kernel: p.kernel,
+                dilation: p.ngram_size,
+                eos: p.eos.unwrap_or(0) as u32,
+            });
+            ple_slot += 1;
+            let added = e.buf(streams);
+            e.op("Add the n-gram branch", Op::Add { a: s, b: branch, dst: added });
+            s = added;
+        }
+        let mixed = e.buf(hidden);
+        let gains = e.buf(hc_count);
+        e.op("Attention hyper-connection", Op::HyperMix {
+            src: s,
+            norm: format!("{}.hc_norm", hc("attn")),
+            down: format!("{}.input_mix_weight_down", hc("attn")),
+            up: format!("{}.input_mix_weight_up", hc("attn")),
+            inject: Some(format!("{}.block_inject_weight", hc("attn"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed,
+            gains: Some(gains),
+        });
+        let branch = match kind.as_str() {
+            "full_attention" => {
+                let q = qsa_dims.map(|(heads, head_dim, ratio, topk)| {
+                    let slot = qsa_slot;
+                    qsa_slot += 1;
+                    QsaShape { slot, heads, head_dim, ratio, topk }
+                });
+                emit_attention(&mut e, &shape, &prefix, mixed, q)
+            }
+            "linear_attention" => {
+                let key_len = key_heads * key_dim;
+                let value_len = value_heads * value_dim;
+                let conv_dim = 2 * key_len + value_len;
+                let qkv = e.matvec("QKV projection", format!("{prefix}.linear_attn.in_proj_qkv"), mixed, conv_dim);
+                let z = e.matvec("Z projection", format!("{prefix}.linear_attn.in_proj_z"), mixed, value_len);
+                let b = e.matvec("β projection", format!("{prefix}.linear_attn.in_proj_b"), mixed, value_heads);
+                let a = e.matvec("a projection", format!("{prefix}.linear_attn.in_proj_a"), mixed, value_heads);
+                let slot = e.program.conv_slots.len();
+                e.program.conv_slots.push((conv_dim, kernel));
+                e.program.delta_slots.push(value_heads * key_dim * value_dim);
+                let conv = e.buf(conv_dim);
+                e.op("Causal convolution", Op::Dconv { slot, weight: format!("{prefix}.linear_attn.conv1d"), src: qkv, dst: conv });
+                let silu = e.buf(conv_dim);
+                e.op("SiLU activation", Op::Silu { src: conv, dst: silu });
+                let out = e.buf(value_len);
+                e.op(
+                    "Delta rule",
+                    Op::DeltaStep { slot, mixed: silu, a, b, a_log: format!("{prefix}.linear_attn.A_log"), dt_bias: format!("{prefix}.linear_attn.dt_bias"), key_dim, key_heads, value_dim, value_heads, dst: out },
+                );
+                let gated = e.buf(value_len);
+                e.op("Gated norm", Op::RmsGated { src: out, z, weight: format!("{prefix}.linear_attn.norm"), block: value_dim, gate: gate_fn, dst: gated });
+                e.matvec("Output projection", format!("{prefix}.linear_attn.out_proj"), gated, hidden)
+            }
+            other => return Err(format!("unknown layer type: {other:?}")),
+        };
+        let written = e.buf(streams);
+        e.op("Write attention branch", Op::HyperWrite { streams: s, branch, gains, hc_count, hidden, dst: written });
+        s = written;
+
+        let mixed2 = e.buf(hidden);
+        let gains2 = e.buf(hc_count);
+        e.op("MLP hyper-connection", Op::HyperMix {
+            src: s,
+            norm: format!("{}.hc_norm", hc("mlp")),
+            down: format!("{}.input_mix_weight_down", hc("mlp")),
+            up: format!("{}.input_mix_weight_up", hc("mlp")),
+            inject: Some(format!("{}.block_inject_weight", hc("mlp"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: mixed2,
+            gains: Some(gains2),
+        });
+        let down = emit_feed_forward(&mut e, &shape, &prefix, mixed2);
+        let next = e.buf(streams);
+        e.op("Write mlp branch", Op::HyperWrite { streams: s, branch: down, gains: gains2, hc_count, hidden, dst: next });
+        s = next;
+    }
+
+    e.layer = None;
+    e.program.logits_from = e.program.ops.len();
+    let final_hidden = e.buf(hidden);
+    e.op("Combine streams", Op::HyperMix {
+        src: s,
+        norm: "model.hyper_connection_mixer.hc_norm".into(),
+        down: "model.hyper_connection_mixer.input_mix_weight_down".into(),
+        up: "model.hyper_connection_mixer.input_mix_weight_up".into(),
+        inject: None,
+        hc_count,
+        hidden,
+        lowrank: hc_lowrank,
+        mixed: final_hidden,
+        gains: None,
+    });
+    e.program.final_hidden = final_hidden;
+    let logits = e.matvec("Vocabulary output", "lm_head".into(), final_hidden, vocab);
+    e.program.logits = logits;
+
+    // The MTP draft head: the next token's embedding and the residual streams are fused
+    // into new streams, one attention layer runs inside them, and a mixer combines the
+    // streams for the shared vocabulary head. The draft consumes and returns the streams,
+    // not the mixed vector, so its input is copied from the streams the body ends with.
+    if text.get("mtp_num_hidden_layers").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        let main_ops = std::mem::take(&mut e.program.ops);
+        let source = s;
+        let hidden_in = e.buf(streams);
+        let token = e.buf(hidden);
+        e.op("Read embedding", Op::EmbRead { table: "model.embed_tokens".into(), dst: token });
+        let en = e.norm("Normalize embedding", token, "mtp.pre_fc_norm_embedding".into(), hidden, hidden);
+        let fe = e.matvec("Embedding projection", "mtp.fc_embedding".into(), en, hidden);
+        let hn = e.norm("Normalize state", hidden_in, "mtp.pre_fc_norm_hidden".into(), streams, streams);
+        let fh = e.buf(streams);
+        e.op("State projection", Op::StreamMatvec { matrix: "mtp.fc_hidden".into(), src: hn, dst: fh, hc_count, hidden });
+        let fused = e.buf(streams);
+        e.op("Join embedding and state", Op::StreamBroadcastAdd { embed: fe, streams: fh, hidden, dst: fused });
+
+        let kv_slot = e.program.kv_slots.len();
+        let prefix = "mtp.layers.0";
+        let hc = |n: &str| format!("{prefix}.{n}_hyper_connection");
+        let mixed = e.buf(hidden);
+        let gains = e.buf(hc_count);
+        e.op("Attention hyper-connection", Op::HyperMix {
+            src: fused,
+            norm: format!("{}.hc_norm", hc("attn")),
+            down: format!("{}.input_mix_weight_down", hc("attn")),
+            up: format!("{}.input_mix_weight_up", hc("attn")),
+            inject: Some(format!("{}.block_inject_weight", hc("attn"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed,
+            gains: Some(gains),
+        });
+        let branch = emit_attention(&mut e, &shape, prefix, mixed, None);
+        let written = e.buf(streams);
+        e.op("Write attention branch", Op::HyperWrite { streams: fused, branch, gains, hc_count, hidden, dst: written });
+
+        let mixed2 = e.buf(hidden);
+        let gains2 = e.buf(hc_count);
+        e.op("MLP hyper-connection", Op::HyperMix {
+            src: written,
+            norm: format!("{}.hc_norm", hc("mlp")),
+            down: format!("{}.input_mix_weight_down", hc("mlp")),
+            up: format!("{}.input_mix_weight_up", hc("mlp")),
+            inject: Some(format!("{}.block_inject_weight", hc("mlp"))),
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: mixed2,
+            gains: Some(gains2),
+        });
+        let down = emit_feed_forward(&mut e, &shape, prefix, mixed2);
+        let hidden_out = e.buf(streams);
+        e.op("Write mlp branch", Op::HyperWrite { streams: written, branch: down, gains: gains2, hc_count, hidden, dst: hidden_out });
+
+        let combined = e.buf(hidden);
+        e.op("Combine streams", Op::HyperMix {
+            src: hidden_out,
+            norm: "mtp.hyper_connection_mixer.hc_norm".into(),
+            down: "mtp.hyper_connection_mixer.input_mix_weight_down".into(),
+            up: "mtp.hyper_connection_mixer.input_mix_weight_up".into(),
+            inject: None,
+            hc_count,
+            hidden,
+            lowrank: hc_lowrank,
+            mixed: combined,
+            gains: None,
+        });
+        let logits_from = e.program.ops.len();
+        let logits = e.matvec("Vocabulary output", "lm_head".into(), combined, vocab);
+        let ops = std::mem::replace(&mut e.program.ops, main_ops);
+        e.program.draft = Some(DraftProgram { ops, hidden_in, source: Some(source), hidden_out, logits_from, logits, kv_slot });
     }
     Ok(e.program)
 }
@@ -1042,6 +1468,14 @@ mod tests {
             Op::GroupNorm { src, sums, squares, dst, .. } => (vec![*src, *sums, *squares], vec![*dst]),
                 Op::Concat { a, b, dst } => (vec![*a, *b], vec![*dst]),
                 Op::Moe { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::StreamInit { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::HyperMix { src, mixed, gains, .. } => (vec![*src], std::iter::once(*mixed).chain(gains.iter().copied()).collect()),
+                Op::HyperWrite { streams, branch, gains, dst, .. } => (vec![*streams, *branch, *gains], vec![*dst]),
+                Op::StreamMatvec { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::StreamBroadcastAdd { embed, streams, dst, .. } => (vec![*embed, *streams], vec![*dst]),
+                Op::Ple { src, dst, .. } => (vec![*src], vec![*dst]),
+                Op::QsaIndex { src, .. } => (vec![*src], vec![]),
+                Op::QsaAttn { query, dst, .. } => (vec![*query], vec![*dst]),
             };
             for r in reads {
                 assert!(written[r], "{} reads a buffer never written", inst.name);
@@ -1050,6 +1484,104 @@ mod tests {
                 written[w] = true;
             }
         }
+    }
+
+    #[test]
+    fn qwen4_compiles_and_wraps_the_body_in_streams() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        assert_eq!(program.family, "qwen4");
+        // The embedding is tiled into the streams, each sub-block reads a mixture of them,
+        // and the streams are combined once for the head.
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::StreamInit { hc_count: 4, .. })));
+        assert!(program.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() >= 2);
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::HyperWrite { .. })));
+        // Qwen4's output gate type is the sigmoid, in the delta rule's gated norm;
+        // Qwen3.5's is always SiLU.
+        assert_eq!(program.ops.iter().filter(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Sigmoid, .. })).count(), 30);
+        let qwen = compile_qwen3_5(QWEN).unwrap();
+        assert!(qwen.ops.iter().any(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Silu, .. })));
+        assert!(!qwen.ops.iter().any(|i| matches!(i.op, Op::RmsGated { gate: GateFn::Sigmoid, .. })));
+    }
+
+    #[test]
+    fn qwen4_compiles_its_mtp_draft_head_over_the_streams() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        let draft = program.draft.as_ref().expect("the checkpoint carries an MTP head");
+        // The draft reads the residual streams, not the mixed vector, and returns streams.
+        let source = draft.source.expect("a draft head fed from a main buffer");
+        assert_eq!(program.buffers[source], program.buffers[draft.hidden_in]);
+        assert_eq!(program.buffers[draft.hidden_out], program.buffers[draft.hidden_in]);
+        assert_eq!(program.buffers[draft.hidden_in], 4 * 2048);
+        // The fused input: a norm and a projection each, then the per-stream projection.
+        assert!(draft.ops.iter().any(|i| matches!(&i.op, Op::StreamMatvec { matrix, .. } if matrix == "mtp.fc_hidden")));
+        assert!(draft.ops.iter().any(|i| matches!(i.op, Op::StreamBroadcastAdd { .. })));
+        // One attention layer inside the streams, then the mixer, then the shared head.
+        assert!(draft.ops.iter().filter(|i| matches!(i.op, Op::HyperMix { .. })).count() == 3);
+        assert!(draft.ops.iter().any(|i| matches!(&i.op, Op::Matvec { matrix, .. } if matrix == "lm_head")));
+    }
+
+    #[test]
+    fn qwen4_compiles_its_n_gram_embedding_at_the_layer_the_config_picks() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        // ple_layer_ids is [2], one-indexed: the embedding sits at layer 1, reads the
+        // streams and adds to them before the attention's hyper-connection.
+        let index = program
+            .ops
+            .iter()
+            .position(|i| matches!(i.op, Op::Ple { .. }))
+            .expect("the checkpoint carries a PLE layer");
+        let ple = &program.ops[index];
+        assert_eq!(ple.layer, Some(1));
+        match &ple.op {
+            Op::Ple { prefix, heads, embed_dim, ngram_size, dilation, slot, eos, .. } => {
+                assert_eq!(prefix, "model.layers.1.ple");
+                assert_eq!((*heads, *embed_dim, *ngram_size, *dilation, *slot, *eos), (16, 2048, 3, 3, 0, 248044));
+            }
+            other => panic!("expected a PLE operation, got {other:?}"),
+        }
+        // Its branch is added to the streams right after it.
+        assert!(matches!(program.ops[index + 1].op, Op::Add { .. }), "{}", program.ops[index + 1].name);
+    }
+
+    #[test]
+    fn qwen4_compiles_its_sparse_attention_indexer_over_every_full_layer() {
+        let program = compile_qwen4(include_str!("../../../models/qwen4-35b-a3b.json")).unwrap();
+        let indexed: Vec<&Op> = program
+            .ops
+            .iter()
+            .filter_map(|i| match &i.op {
+                Op::QsaIndex { heads, head_dim, ratio, topk, prefix, .. } => {
+                    assert_eq!((*heads, *head_dim, *ratio, *topk), (4, 128, 4, 512));
+                    assert!(prefix.starts_with("model.layers.") && prefix.ends_with(".self_attn.indexer"));
+                    Some(&i.op)
+                }
+                _ => None,
+            })
+            .collect();
+        // One indexer per full-attention layer, in order, each read by its own attention.
+        assert_eq!(indexed.len(), program.ops.iter().filter(|i| i.layer.is_some() && matches!(&i.op, Op::Matvec { matrix, .. } if matrix.ends_with("self_attn.q_proj"))).count());
+        let slots: Vec<usize> = indexed
+            .iter()
+            .map(|op| if let Op::QsaIndex { slot, .. } = op { *slot } else { unreachable!() })
+            .collect();
+        assert_eq!(slots, (0..indexed.len()).collect::<Vec<_>>());
+        assert!(program.ops.iter().any(|i| matches!(&i.op, Op::QsaAttn { index, .. } if *index == 0)));
+        // The MTP draft head attends over every cached key: its context never reaches the
+        // budget, so the full attention is exact there.
+        let draft = program.draft.as_ref().unwrap();
+        assert!(draft.ops.iter().all(|i| !matches!(i.op, Op::QsaIndex { .. })));
+    }
+
+    #[test]
+    fn the_experimental_port_name_compiles_as_qwen4() {
+        // The experimental port declares its architecture `qwen4_exp`: the same program.
+        let config = include_str!("../../../models/qwen4-35b-a3b.json")
+            .replacen(r#""model_type": "qwen4_moe""#, r#""model_type": "qwen4_exp""#, 1)
+            .replacen(r#""model_type": "qwen4_moe_text""#, r#""model_type": "qwen4_exp_text""#, 1);
+        let program = compile_model(&config).unwrap();
+        assert_eq!(program.family, "qwen4");
+        assert!(program.draft.is_some());
+        assert!(program.ops.iter().any(|i| matches!(i.op, Op::Ple { .. })));
     }
 }
 
