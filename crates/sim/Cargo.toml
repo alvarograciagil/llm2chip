@@ -11,7 +11,6 @@ model-ir = { path = "../model-ir" }
 netlist = { path = "../netlist" }
 half = "2"
 memmap2 = "0.9"
-multiversion = "0.8"
 rayon = "1"
 libm = "0.2"
 minijinja = "2"
@@ -35,6 +34,10 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-metal = "0.3"
+
+# The weight kernels' AVX dispatch exists on x86_64 only; elsewhere the crate is unused.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+multiversion = "0.8"
 
 # Voice, two parts apart: speech to text (`listen`) and text to speech (`speak`). Without
 # either, nothing of voice is built.

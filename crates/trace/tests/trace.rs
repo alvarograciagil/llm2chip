@@ -193,11 +193,11 @@ fn a_replayed_cycle_is_the_recorded_one() {
     eprintln!("replay ready in {:.1} s", started.elapsed().as_secs_f64());
     let logits = trace.steps[1].start;
     for cycle in [0, 256, 300, trace.steps[0].cycles - 1, logits + 3] {
-        for die in 0..4 {
+        for (die, traced) in trace.dies.iter().enumerate() {
             let frames = replay.frames(die, "", cycle, 2).unwrap();
             assert_eq!(frames[0].cycle, cycle);
             let pc = i32::from_str_radix(&frames[0].nets["pc"], 2).unwrap();
-            let recorded = trace.dies[die].pcs[cycle as usize];
+            let recorded = traced.pcs[cycle as usize];
             // A halted die's sequencer stays where it stopped; the trace writes -1.
             if recorded >= 0 {
                 assert_eq!(pc, recorded, "die {die}, cycle {cycle}");
