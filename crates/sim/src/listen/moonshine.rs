@@ -416,7 +416,7 @@ impl Moonshine {
         let c = &self.config;
         let mut x = self.front(samples)?;
         let frames = x.len();
-        for layer in 0..c.encoder_layers {
+        for (layer, windows) in streaming.windows.iter().enumerate() {
             let p = |n: &str| format!("model.encoder.layers.{layer}.{n}");
             let first = unit_offset(self.tensor(&p("input_layernorm.gamma"))?);
             let second = unit_offset(self.tensor(&p("post_attention_layernorm.gamma"))?);
@@ -425,7 +425,7 @@ impl Moonshine {
             let keys = normed.iter().map(|row| self.linear(&p("self_attn.k_proj"), row)).collect::<Result<Vec<_>, _>>()?;
             let values = normed.iter().map(|row| self.linear(&p("self_attn.v_proj"), row)).collect::<Result<Vec<_>, _>>()?;
             for (t, q) in queries.iter().enumerate() {
-                let seen = window(t, frames, streaming.windows[layer]);
+                let seen = window(t, frames, *windows);
                 let attended = attend(q, &keys[seen.clone()], &values[seen], c.head_dim);
                 add(&mut x[t], &self.linear(&p("self_attn.o_proj"), &attended)?);
                 let normed = layer_norm(&x[t], &second);
