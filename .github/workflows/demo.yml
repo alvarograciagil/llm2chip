@@ -73,6 +73,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          # The chip tests build the firmware for this target; without it they skip.
+          targets: riscv32im-unknown-none-elf
       - uses: Swatinem/rust-cache@v2
       - name: Tests and lints
         run: scripts/check.sh --rust

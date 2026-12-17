@@ -370,6 +370,9 @@ impl Talk {
 /// whether it waits or answers, so the next conversation starts as the first did.
 #[test]
 fn a_conversation_goes_on_over_its_cache_until_the_clear_pin() {
+    if build_firmware().is_none() {
+        return;
+    }
     // A die that keeps each column of the cache's tokens together clears it whole.
     let state = conversation_on(netlist::DieConfig { microcode_bits: 15, ..cell_die_config() }, "columns");
     assert!(state.iter().all(|e| e.row == 0));
@@ -379,6 +382,9 @@ fn a_conversation_goes_on_over_its_cache_until_the_clear_pin() {
 /// rows the conversation used.
 #[test]
 fn a_die_with_the_cache_by_rows_clears_only_the_rows_used() {
+    if build_firmware().is_none() {
+        return;
+    }
     // Without the wide sums a die keeps the cache a token's row after another.
     let die = netlist::DieConfig { microcode_bits: 15, features: netlist::DieFeatures::without_register_windows(), ..cell_die_config() };
     let state = conversation_on(die, "rows");
