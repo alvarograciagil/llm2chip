@@ -1194,7 +1194,6 @@ impl Gen {
 
     /// What the wide memory holds plus a product, or the total over the units, registered for its write.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn wide_sum(&mut self, b: &mut Builder, (name, adder, register, mux): (&str, &str, &str, &str), held: &[Bit], product: &[Bit], (fresh, chain): (Bit, Bit), (bits, fraction): (u32, usize), across: Option<(Bit, &[Bit])>) -> Vec<Bit> {
         let q = b.wire(&format!("{name}_q"), bits);
         // Chained, the sum goes on from its own last total.
