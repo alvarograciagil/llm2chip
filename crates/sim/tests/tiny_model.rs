@@ -336,12 +336,12 @@ fn qwen4_reads_its_n_gram_table_on_the_engine() {
         let mut full = history.clone();
         full.push(token as i64);
         let mut shifted = vec![vec![eos as i64; full.len()]; ngram_size];
-        for s in 0..ngram_size {
+        for (s, row) in shifted.iter_mut().enumerate() {
             let mut segment_start = 0i64;
             for (p, &t) in full.iter().enumerate() {
                 let source = p as i64 - s as i64;
                 if source >= 0 && p as i64 - segment_start >= s as i64 {
-                    shifted[s][p] = full[source as usize];
+                    row[p] = full[source as usize];
                 }
                 if t == eos as i64 {
                     segment_start = p as i64 + 1;
@@ -500,8 +500,8 @@ fn qwen4_attends_over_the_keys_its_indexer_selected() {
             let normed = rms(&pooled, &k_norm);
             let mut normed = normed;
             rotate(&mut normed, positions[b * ratio]);
-            for h in 0..heads {
-                let dot: f32 = queries[h].iter().zip(&normed).map(|(a, b)| a * b).sum();
+            for q in queries.iter() {
+                let dot: f32 = q.iter().zip(&normed).map(|(a, b)| a * b).sum();
                 scores[b] += dot.max(0.0);
             }
         }
@@ -520,9 +520,7 @@ fn qwen4_attends_over_the_keys_its_indexer_selected() {
         for r in 0..ratio {
             expected[winner * ratio + r] = true;
         }
-        for t in complete * ratio..tokens_count {
-            expected[t] = true;
-        }
+        expected[complete * ratio..].fill(true);
         assert_eq!(selected_engine.qsa_selection(0), Some(expected.as_slice()), "la selección difiere en el paso {step}");
         assert_ne!(dense_logits, sparse_logits, "los logits coinciden aunque la atención se restringió en el paso {step}");
     }

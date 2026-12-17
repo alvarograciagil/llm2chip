@@ -1992,7 +1992,9 @@ mod tests {
         for _ in 0..100 {
             estimate(&model, &ChipParams::default()).unwrap();
         }
-        // Debug build, about six times slower than the release build the app uses.
-        assert!(start.elapsed().as_millis() < 6000, "{:?}", start.elapsed());
+        // Release, the build the app uses, runs this in about a second alone; the suite's
+        // other tests and slower machines stretch it, so each profile's bound has room.
+        let limit = if cfg!(debug_assertions) { 60_000 } else { 15_000 };
+        assert!(start.elapsed().as_millis() < limit, "{:?}", start.elapsed());
     }
 }

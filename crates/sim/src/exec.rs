@@ -1063,7 +1063,7 @@ impl Engine {
         // first token's position, scored against every query head.
         let kw = self.floats[&format!("{k_norm}.weight")].clone();
         let mut scores = vec![0f32; complete];
-        for b in 0..complete {
+        for (b, score) in scores.iter_mut().enumerate() {
             let mut pooled = vec![0f32; head_dim];
             for r in 0..ratio {
                 let key = &state.keys[(b * ratio + r) * head_dim..(b * ratio + r + 1) * head_dim];
@@ -1077,9 +1077,9 @@ impl Engine {
             let normalized: Vec<f32> = pooled.iter().zip(&kw).map(|(p, w)| p * inv * (1.0 + w)).collect();
             pooled = normalized;
             rotate_at(&mut pooled, &self.inverse_freq[0], self.mrope_section, state.positions[b * ratio]);
-            for h in 0..heads {
-                let dot: f32 = queries[h].iter().zip(&pooled).map(|(a, b)| a * b).sum();
-                scores[b] += dot.max(0.0);
+            for q in queries.iter() {
+                let dot: f32 = q.iter().zip(&pooled).map(|(a, b)| a * b).sum();
+                *score += dot.max(0.0);
             }
         }
         scores.iter_mut().for_each(|v| *v /= (head_dim as f32).sqrt());
@@ -1094,9 +1094,7 @@ impl Engine {
                 selected[b * ratio + r] = true;
             }
         }
-        for t in complete * ratio..tokens {
-            selected[t] = true;
-        }
+        selected[complete * ratio..].fill(true);
         state.selected = selected;
         state.active = true;
         Ok(())
@@ -1120,12 +1118,12 @@ impl Engine {
         let eos = self.ple[slot].eos;
         history.push(token as i64);
         let mut shifted = vec![vec![eos; history.len()]; ngram_size];
-        for s in 0..ngram_size {
+        for (s, row) in shifted.iter_mut().enumerate() {
             let mut segment_start = 0i64;
             for (p, &t) in history.iter().enumerate() {
                 let source = p as i64 - s as i64;
                 if source >= 0 && p as i64 - segment_start >= s as i64 {
-                    shifted[s][p] = history[source as usize];
+                    row[p] = history[source as usize];
                 }
                 if t == eos {
                     segment_start = p as i64 + 1;
@@ -1144,8 +1142,8 @@ impl Engine {
             for ngram in 2..=ngram_size {
                 let start = (ngram - 2) * per_ngram;
                 let mut mixed = shifted[0][last] * state.multipliers[0];
-                for p in 1..ngram {
-                    mixed ^= shifted[p][last] * state.multipliers[p];
+                for (row, &multiplier) in shifted[1..ngram].iter().zip(&state.multipliers[1..ngram]) {
+                    mixed ^= row[last] * multiplier;
                 }
                 for j in 0..per_ngram {
                     let h = start + j;

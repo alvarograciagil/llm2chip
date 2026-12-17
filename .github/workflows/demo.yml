@@ -12,8 +12,11 @@ on:
       - "Cargo.*"
       - "scripts/build-wasm.sh"
       - "scripts/demo-models.sh"
+      - "scripts/check.sh"
       - "space/**"
       - ".github/workflows/demo.yml"
+  # A pull request gets the same build and checks; only main publishes.
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -61,9 +64,22 @@ jobs:
         with:
           path: web/dist
 
+  # The Rust half of scripts/check.sh, the local CI from CONTRIBUTING. The build job
+  # covers the web; with this red, nothing publishes.
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests and lints
+        run: scripts/check.sh --rust
+
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: build
+    needs: [build, check]
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -79,6 +95,7 @@ jobs:
   # can share its memory with workers: models of 32 MB or more run on several threads.
   space:
     if: github.ref == 'refs/heads/main' && vars.HF_SPACE != ''
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

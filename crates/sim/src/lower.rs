@@ -179,18 +179,18 @@ fn matrices_of(program: &Program, op: &Op) -> Vec<(String, usize, usize)> {
         }
         Op::Mla { embed, unembed, heads, nope, lora, value_dim, .. } => vec![(embed.clone(), heads * lora, *nope), (unembed.clone(), heads * value_dim, *lora)],
         Op::HyperMix { src, down, up, inject, hc_count, hidden, lowrank, .. } => {
-            let streams = (*hc_count as usize) * (*hidden as usize);
+            let streams = *hc_count * *hidden;
             let _ = program.buffers[*src];
             let mut list = vec![
-                (down.clone(), *lowrank as usize, streams),
-                (up.clone(), streams, *lowrank as usize),
+                (down.clone(), *lowrank, streams),
+                (up.clone(), streams, *lowrank),
             ];
             if let Some(inject) = inject {
-                list.push((inject.clone(), *hc_count as usize, streams));
+                list.push((inject.clone(), *hc_count, streams));
             }
             list
         }
-        Op::StreamMatvec { matrix, hidden, .. } => vec![(matrix.clone(), *hidden as usize, *hidden as usize)],
+        Op::StreamMatvec { matrix, hidden, .. } => vec![(matrix.clone(), *hidden, *hidden)],
         Op::SigmoidMoe { prefix, src, experts, intermediate, shared_intermediate, .. } => {
             let hidden = program.buffers[*src];
             let mut list = vec![
